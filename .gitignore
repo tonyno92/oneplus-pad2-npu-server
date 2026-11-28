@@ -1,6 +1,32 @@
-/ndk/
-/qairt/
+# Toolchain & SDK pesanti (restano in locale nel workspace)
+ndk/*
+!ndk/README.md
+qairt/*
+!qairt/README.md
 *.zip
-*.bin
-npu-openai-server/build/
+*.tar.gz
+*.tar.xz
+
+# Ambiente venv compilazione modello Qualcomm HUB
 .venv
+
+# Pesi modello e bundle binari (restano in locale / sul device)
+genie_bundle_qwen3/*.bin
+genie_bundle_qwen3/*.json
+genie_bundle_qwen3/*.txt
+!configs/**/*.json
+
+# Output di compilazione e backup editor
+build/
+npu-openai-server/build/
+*.old
+*.old*
+*.bak
+*.log
+
+# Residui AI Hub / PyTorch
+tmp*.aimet/
+tmp*.aimet.zip
+torchinductor_*/
+__pycache__/
+*.pyc
