@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="it">
 <head>
@@ -37,22 +36,22 @@
   <div class="eyebrow"><span class="pulse"></span> TECHNICAL PROJECT · SNAPDRAGON 8 GEN 3</div>
   <h1>AI inference.<br><span>Powered by NPU.</span></h1>
   <p class="hero-description">
-    Trasformare OnePlus Pad 2 in un server di inferenza AI
+    Trasformare OnePlus Pad 2 in un server di inferenza AI locale in LAN
     compatibile con le API OpenAI, sfruttando esclusivamente
     Qualcomm Hexagon V75.
   </p>
   <div class="hero-tags">
     <span>SM8650</span>
     <span>HEXAGON V75</span>
-    <span>QAIRT</span>
-    <span>GENIE SDK</span>
+    <span>QAIRT 2.50</span>
+    <span>GENIE 1.20.0</span>
     <span>W4A16</span>
   </div>
   <div class="hero-actions">
     <a class="button primary" href="#architecture">Esplora architettura ↗</a>
     <a class="button secondary" href="#roadmap">Avanzamento progetto</a>
   </div>
-  <div class="hero-note">NPU-ONLY ARCHITECTURE · ANDROID ARM64 · LAN SERVER</div>
+  <div class="hero-note">NPU-ONLY ARCHITECTURE · ANDROID ARM64 · LAN SERVER OPERATIVO :8080</div>
 </section>
 
 <section class="stats">
@@ -72,9 +71,9 @@
     <small>milliseconds</small>
   </article>
   <article class="stat-card">
-    <span>MODEL SIZE</span>
-    <strong>3.02 GB</strong>
-    <small>4 context binaries</small>
+    <span>DAEMON INIT</span>
+    <strong>3.88 s</strong>
+    <small>3.02 GB mmap · ~328 MB DMA-BUF</small>
   </article>
 </section>
 
@@ -82,44 +81,44 @@
   <div class="section-heading">
     <span class="eyebrow">01 / SYSTEM DESIGN</span>
     <h2>Architettura end-to-end</h2>
-    <p>Dal client IDE fino alle unità di calcolo Hexagon.</p>
+    <p>Dal client IDE/LAN fino alle unità di calcolo Hexagon.</p>
   </div>
 
   <div class="architecture">
     <div class="arch-node client">
       <small>01 · CLIENT LAN</small>
-      <h3>VS Code / Cursor / Continue</h3>
-      <p>HTTP · JSON · SSE</p>
+      <h3>VS Code / Continue / Cursor / Cline / Alpaca</h3>
+      <p>HTTP/1.1 · JSON · SSE (192.168.10.166:8080)</p>
     </div>
     <div class="connector">↓ HTTP :8080</div>
     <div class="arch-node">
-      <small>02 · ANDROID USER SPACE</small>
+      <small>02 · ANDROID USER SPACE (setsid daemon)</small>
       <h3>npu-openai-server</h3>
-      <p>C++ · NDK · OpenAI Adapter · ChatML</p>
+      <p>C++17 · NDK r30 · std::mutex · ChatML · Sliding Window · UTF-8 SSE</p>
     </div>
-    <div class="connector">↓ Genie C API</div>
+    <div class="connector">↓ Genie C API 1.20.0</div>
     <div class="arch-node highlight">
       <small>03 · INFERENCE ENGINE</small>
       <h3>libGenie.so</h3>
-      <p>Tokenizer · Sampler · KV-Cache</p>
+      <p>Tokenizer BPE · Sampler · InferenceScheduler · KV-Cache + longcontext</p>
     </div>
     <div class="connector">↓ QNN Runtime</div>
     <div class="arch-node">
       <small>04 · QUALCOMM RUNTIME</small>
       <h3>QNN HTP</h3>
-      <p>Context Binaries · FastRPC · DMA-BUF</p>
+      <p>4 Context Binaries (mmap) · FastRPC · 8 DMA-BUF (~328 MB)</p>
     </div>
     <div class="connector">↓ FastRPC</div>
     <div class="arch-node npu">
       <small>05 · HARDWARE ACCELERATOR</small>
       <h3>Hexagon V75 NPU</h3>
-      <p>HMX · HVX · VTCM</p>
+      <p>HMX · HVX · VTCM (Unsigned PD)</p>
     </div>
   </div>
 
   <div class="info-box">
     <b>Vincolo architetturale:</b>
-    l'inferenza utilizza QnnHtp senza fallback CPU/GPU.
+    l'inferenza utilizza esclusivamente <code>QnnHtp</code> senza fallback CPU/GPU e senza app APK (esecuzione da <code>/data/local/tmp/npu_llm/</code> con script anti-Doze reversibile).
   </div>
 </section>
 
@@ -141,6 +140,7 @@
         <div><span>soc_model</span><b>57</b></div>
         <div><span>RAM</span><b>16 GB LPDDR5X</b></div>
         <div><span>Banda teorica</span><b>~68 GB/s</b></div>
+        <div><span>Host Build</span><b>Fedora 44 · Android NDK r30</b></div>
       </div>
     </article>
 
@@ -174,11 +174,12 @@
     <div>
       <span class="panel-label">SELECTED MODEL</span>
       <h3>Qwen3-4B-Instruct-2507</h3>
-      <p>Modello per codice, JSON e agenti AI.</p>
+      <p>Modello per codice, JSON e tool calling senza blocchi &lt;think&gt; superflui.</p>
       <div class="hero-tags">
         <span>W4A16</span>
         <span>INT4 WEIGHTS</span>
         <span>FP16 ACTIVATIONS</span>
+        <span>4096 CTX</span>
       </div>
     </div>
     <div class="model-size">
@@ -213,17 +214,16 @@
   </div>
 
   <div class="info-box">
-    <b>Compilazione AOT:</b>
-    40 CompileJob e 4 LinkJob.
-    Dieci grafi statici per shard, tra Prefill ar128
-    e Decode ar1, con cinque bucket di context length.
+    <b>Compilazione AOT &amp; Budget Reale:</b>
+    40 CompileJob e 4 LinkJob (10 grafi statici per shard: Prefill <code>ar128</code> e Decode <code>ar1</code> su bucket <code>cl512..cl4096</code>).
+    Con <code>prompt_ar128</code> sul bucket massimo <code>cl4096</code>, il <code>cache_budget</code> effettivo in KV-Cache è <b>3968 token</b> (<code>4096 - 128</code>).
   </div>
 </section>
 
 <section class="section" id="runtime">
   <div class="section-heading">
     <span class="eyebrow">04 / ANDROID RUNTIME</span>
-    <h2>QAIRT + Genie SDK</h2>
+    <h2>QAIRT 2.50 + Genie SDK 1.20.0</h2>
     <p>Il runtime nativo che collega il modello al processore neurale.</p>
   </div>
 
@@ -242,18 +242,18 @@
 
     <article class="panel">
       <span class="panel-label">HIGH LEVEL</span>
-      <h3>Genie SDK</h3>
+      <h3>Genie SDK (C API 1.20.0)</h3>
       <ul class="clean-list">
-        <li>libGenie.so</li>
-        <li>Tokenizer BPE</li>
-        <li>Sampler</li>
-        <li>KV-Cache</li>
-        <li>Gestione dei quattro shard</li>
+        <li>libGenie.so (solo libc/libm/libdl/liblog)</li>
+        <li>GenieTokenizer_encode (BPE + alloc callback)</li>
+        <li>GenieSampler_applyConfig (dinamico + greedy)</li>
+        <li>GENIE_DIALOG_PARAM_CONTEXT_OCCUPANCY</li>
+        <li>InferenceScheduler + longcontext sliding-window</li>
       </ul>
     </article>
   </div>
 
-  <h3 class="subheading">Configurazione hardware</h3>
+  <h3 class="subheading">Configurazione hardware &amp; workaround KV</h3>
 
   <div class="code-card">
     <div class="code-header">
@@ -276,7 +276,7 @@
   <div class="code-card">
     <div class="code-header">
       genie_config.json
-      <span>CONFIGURATION</span>
+      <span>UPDATED · LONGCONTEXT FIX</span>
     </div>
     <pre><code>{
   "dialog": {
@@ -289,9 +289,28 @@
       "bos-token": 151643,
       "eos-token": 151645
     },
+    "sampler": {
+      "version": 1,
+      "seed": -1,
+      "temp": 0.7,
+      "top-k": 40,
+      "top-p": 0.9
+    },
+    "tokenizer": {
+      "version": 1,
+      "path": "tokenizer.json"
+    },
     "engine": {
       "version": 1,
       "n-threads": 3,
+      "longcontext": {
+        "version": 1,
+        "type": "sliding-window",
+        "sliding-window": {
+          "version": 1,
+          "window-size": 4096
+        }
+      },
       "backend": {
         "version": 1,
         "type": "QnnHtp",
@@ -326,13 +345,18 @@
   }
 }</code></pre>
   </div>
+
+  <div class="info-box">
+    <b>Perché <code>longcontext</code> è abilitato su <code>engine</code>:</b>
+    in QAIRT <code>2.50.0.260828</code>, <code>NspEngine::reset()</code> chiama <code>updateKV(0)</code> che esce subito come no-op quando <code>getKVNPast() == getKVNValidKV()</code> (<code>qnn-htp.cpp:395</code>). Al turno successivo dopo risposte &gt; 384 token, <code>setActiveVariant(128, 512)</code> viene invocato prima di <code>dispatchUpdate(0)</code> (<code>nsp-model.cpp:7586</code> vs <code>7609</code>) provocando <code>KV$ exceeded budget</code>. Con <code>sliding-window</code>, il riallineamento passa senza errori e <code>dispatchUpdate(0)</code> azzera regolarmente la KV-Cache.
+  </div>
 </section>
 
 <section class="section" id="benchmark">
   <div class="section-heading">
     <span class="eyebrow">05 / PERFORMANCE</span>
     <h2>Benchmark reali</h2>
-    <p>Risultati riportati dal profile.json sul OnePlus Pad 2.</p>
+    <p>Metriche misurate da <code>profile.json</code> e dal demone residente su OnePlus Pad 2.</p>
   </div>
 
   <div class="benchmark-grid">
@@ -358,10 +382,10 @@
     </article>
 
     <article class="benchmark-card">
-      <small>INITIALIZATION</small>
-      <strong>5.20 <i>s</i></strong>
-      <div class="meter"><span style="width:52%"></span></div>
-      <p>GenieDialog_create</p>
+      <small>DAEMON INITIALIZATION</small>
+      <strong>3.88 <i>s</i></strong>
+      <div class="meter"><span style="width:68%"></span></div>
+      <p>npu-openai-server (3875 ms · 5.20 s CLI)</p>
     </article>
   </div>
 
@@ -371,10 +395,11 @@
   </div>
 
   <div class="spec-list panel">
+    <div><span>Daemon init (npu-openai-server)</span><b>3875 ms (una tantum)</b></div>
+    <div><span>CLI init (genie-t2t-run)</span><b>5.20 s</b></div>
     <div><span>GenieDialog_free</span><b>0.31 s</b></div>
-    <div><span>Model loading</span><b>5.20 s</b></div>
-    <div><span>Decode tokens</span><b>90</b></div>
-    <div><span>Context window</span><b>4096</b></div>
+    <div><span>Memoria DMA-BUF runtime</span><b>~328 MB (343.933.440 B / 8 buffer)</b></div>
+    <div><span>Context window / Budget ar128</span><b>4096 / 3968 token</b></div>
   </div>
 </section>
 
@@ -382,51 +407,70 @@
   <div class="section-heading">
     <span class="eyebrow">06 / OPENAI COMPATIBILITY</span>
     <h2>Il server API</h2>
-    <p>Il Modulo 3 porterà l'inferenza NPU negli strumenti di sviluppo.</p>
+    <p>Demone C++17 (NDK r30, <code>cpp-httplib</code> + <code>nlohmann/json</code>) operativo in LAN sulla porta 8080.</p>
+  </div>
+
+  <div class="endpoint">
+    <span class="method get">GET</span>
+    <code>/health</code>
+    <p>Restituisce stato del demone, model ID, finestra contesto e <code>kv_occupancy</code> reale.</p>
   </div>
 
   <div class="endpoint">
     <span class="method get">GET</span>
     <code>/v1/models</code>
-    <p>Espone l'identificativo del modello per i client.</p>
+    <p>Espone l'identificativo <code>qwen3-4b-instruct-2507-npu</code> per i client OpenAI.</p>
   </div>
 
   <div class="endpoint">
     <span class="method post">POST</span>
     <code>/v1/chat/completions</code>
-    <p>Gestione conversazioni, completamenti e streaming SSE.</p>
+    <p>Gestione conversazioni multi-turno con sliding-window applicativo, streaming SSE (<code>data: [DONE]</code>) e risposta JSON completa con <code>usage</code>.</p>
   </div>
 
-  <h3 class="subheading">Parametri compatibili</h3>
+  <div class="endpoint">
+    <span class="method options">OPTIONS</span>
+    <code>/*</code>
+    <p>Preflight CORS completo per client web e IDE locali.</p>
+  </div>
+
+  <h3 class="subheading">Parametri e meccanismi supportati</h3>
 
   <div class="spec-list panel">
-    <div><span>temperature</span><b>Sampler</b></div>
-    <div><span>top_p</span><b>Sampler</b></div>
-    <div><span>max_tokens</span><b>Generation limit</b></div>
-    <div><span>stream</span><b>SSE / JSON</b></div>
-    <div><span>stop</span><b>Stop sequences</b></div>
+    <div><span>temperature</span><b>Sampler dinamico (<= 0.001 → greedy)</b></div>
+    <div><span>top_p / top_k / seed</span><b>Sampler dinamico via GenieSampler_applyConfig</b></div>
+    <div><span>max_tokens / max_completion_tokens</span><b>Applicati con GenieDialog_setMaxNumTokens</b></div>
+    <div><span>stream / stream_options.include_usage</span><b>SSE (con UTF-8 carry buffer) / JSON</b></div>
+    <div><span>stop</span><b>Stop sequences native + filtro prefissi SSE</b></div>
+    <div><span>tools / tool_calls / role: tool</span><b>Formattazione ChatML &lt;tool_call&gt; / &lt;tool_response&gt;</b></div>
+    <div><span>Persistenza tablet</span><b>start_server.sh / stop_server.sh / status_server.sh</b></div>
   </div>
 
-  <h3 class="subheading">Configurazione prevista del client</h3>
+  <h3 class="subheading">Configurazione attiva del client</h3>
 
   <div class="code-card">
-    <div class="code-header">OPENAI CLIENT <span>PLANNED CONFIG</span></div>
+    <div class="code-header">OPENAI CLIENT <span>ACTIVE LAN CONFIG</span></div>
     <pre><code>Base URL:
-http://&lt;IP_LOCALE_ONEPLUS_PAD_2&gt;:8080/v1
+http://192.168.10.166:8080/v1
 
 Model:
 qwen3-4b-instruct-2507-npu
 
 API Key:
-npu-local</code></pre>
+npu-local
+
+Context Length:
+4096</code></pre>
+  </div>
+
+  <div class="info-box">
+    <b>Stato operativo in LAN:</b>
+    il server è compilato, deployato in <code>/data/local/tmp/npu_llm/</code> e validato con <code>curl</code> e <b>Alpaca</b> sia in <code>stream: false</code> che in conversazioni lunghe <code>stream: true</code> (risolti i bug di <code>SIGSEGV</code> SSE e di overflow KV dopo turni lunghi).
   </div>
 
   <div class="warning-box">
-    <b>Stato attuale:</b>
-    gli endpoint HTTP, lo streaming SSE e il demone C++
-    sono ancora da implementare.
-    Questa sezione descrive l'interfaccia progettata,
-    non un server già operativo.
+    <b>Bug aperto (#3 — Priorità immediata):</b>
+    premendo il tasto <b>Stop</b> su Alpaca mentre il modello è in streaming (<code>stream: true</code>), le richieste successive non ricevono più risposta e richiedono il riavvio del server (indagine in corso tra deadlock <code>npu_mutex</code>/<code>cpp-httplib</code> e stato interno dopo <code>GENIE_DIALOG_ACTION_ABORT</code>). Da allineare inoltre <code>safe_limit</code> da <code>4032</code> a <code>3936</code>.
   </div>
 </section>
 
@@ -451,9 +495,9 @@ npu-local</code></pre>
     <article class="term"><b>UMA</b><p>Unified Memory Architecture: memoria fisica condivisa.</p></article>
     <article class="term"><b>FastRPC</b><p>Comunicazione tra ARM e cDSP.</p></article>
     <article class="term"><b>Stub / Skel</b><p>Proxy CPU e componente eseguito sul DSP.</p></article>
-    <article class="term"><b>QAIRT</b><p>Qualcomm AI Runtime SDK.</p></article>
+    <article class="term"><b>QAIRT</b><p>Qualcomm AI Runtime SDK (v2.50.0.260828).</p></article>
     <article class="term"><b>QNN</b><p>Qualcomm AI Engine Direct.</p></article>
-    <article class="term"><b>Genie</b><p>Motore di inferenza generativa basato su QNN.</p></article>
+    <article class="term"><b>Genie</b><p>Motore di inferenza generativa basato su QNN (API 1.20.0).</p></article>
     <article class="term"><b>AIMET</b><p>Toolkit Qualcomm per quantizzazione e calibrazione.</p></article>
     <article class="term"><b>W4A16</b><p>Pesi INT4 e attivazioni FP16/INT16.</p></article>
     <article class="term"><b>RoPE</b><p>Rotary Position Embedding.</p></article>
@@ -464,6 +508,10 @@ npu-local</code></pre>
     <article class="term"><b>DCVS</b><p>Dynamic Clock and Voltage Scaling.</p></article>
     <article class="term"><b>DMA-BUF</b><p>Meccanismo Linux per la condivisione di buffer.</p></article>
     <article class="term"><b>ChatML</b><p>Formato strutturato dei messaggi del modello.</p></article>
+    <article class="term"><b>NDK r30</b><p>Android Native Development Kit per cross-compilazione ARM64 con -static-libstdc++.</p></article>
+    <article class="term"><b>InferenceScheduler</b><p>Scheduler interno a QAIRT 2.50 per gestione slot KV e batching.</p></article>
+    <article class="term"><b>longcontext</b><p>Modalità sliding-window di Genie usata per aggirare il bug di reset() KV.</p></article>
+    <article class="term"><b>Doze / setsid</b><p>Gestione risparmio energetico Android e avvio demone persistente senza root.</p></article>
 
   </div>
 </section>
@@ -479,18 +527,18 @@ npu-local</code></pre>
     </a>
     </div>
     <h2>Roadmap del progetto</h2>
-    <p>Avanzamento documentato e prossimi obiettivi.</p>
+    <p>Avanzamento documentato e prossimi passi immediati.</p>
   </div>
 
   <div class="progress-summary">
     <div>
-      <strong>2 / 3</strong>
-      <span>Moduli completati</span>
+      <strong>85%</strong>
+      <span>Moduli 0–2 completi · Modulo 3 operativo in LAN (Step 3.3 in chiusura)</span>
     </div>
     <div class="progress-track">
-      <span style="width:66.67%"></span>
+      <span style="width:85%"></span>
     </div>
-    <small>Avanzamento per moduli principali.</small>
+    <small>Prossimo blocco da risolvere: recovery post-Stop SSE (GENIE_DIALOG_ACTION_ABORT) + validazione VS Code.</small>
   </div>
 
   <div class="timeline">
@@ -500,7 +548,7 @@ npu-local</code></pre>
       <div>
         <small>MODULE 00</small>
         <h3>Architettura e pianificazione</h3>
-        <p>Scelta dello stack QAIRT, Genie e NPU V75.</p>
+        <p>Scelta dello stack QAIRT, Genie e NPU V75 (vincolo NPU-only).</p>
         <span class="status done-label">COMPLETATO</span>
       </div>
     </article>
@@ -510,7 +558,7 @@ npu-local</code></pre>
       <div>
         <small>MODULE 01</small>
         <h3>Modello e compilazione AOT</h3>
-        <p>Qwen3 W4A16, 40 CompileJob, 4 LinkJob e Context Binaries.</p>
+        <p>Qwen3-4B-Instruct-2507 W4A16, fix tmpfs, 40 CompileJob, 4 LinkJob e Context Binaries (3.02 GB).</p>
         <span class="status done-label">COMPLETATO</span>
       </div>
     </article>
@@ -520,7 +568,7 @@ npu-local</code></pre>
       <div>
         <small>MODULE 02</small>
         <h3>Runtime Android e benchmark</h3>
-        <p>QAIRT, Genie, configurazioni V75 e benchmark NPU.</p>
+        <p>QAIRT 2.50.0.260828, Genie 1.20.0, configurazioni V75 e benchmark reali NPU.</p>
         <span class="status done-label">COMPLETATO</span>
       </div>
     </article>
@@ -528,15 +576,32 @@ npu-local</code></pre>
     <article class="timeline-item pending">
       <span class="timeline-marker">03</span>
       <div>
-        <small>MODULE 03 · NEXT</small>
+        <small>MODULE 03 · IN CHIUSURA</small>
         <h3>OpenAI API Server</h3>
-        <p>Demone C++ nativo, endpoint OpenAI e streaming SSE.</p>
+        <p>Demone C++17 nativo, endpoint OpenAI in LAN e persistenza su tablet.</p>
         <ul>
-          <li>Step 3.1 — Android NDK e cross-compilazione</li>
-          <li>Step 3.2 — API, ChatML, sampler e mutex</li>
-          <li>Step 3.3 — Avvio persistente e integrazione LAN</li>
+          <li>✓ Step 3.1 — Android NDK r30 su Fedora 44, smoke test <code>Genie C API 1.20.0</code></li>
+          <li>✓ Step 3.2 — API OpenAI, sliding-window, <code>setMaxNumTokens</code>, KV occupancy, fix <code>SIGSEGV</code>/UTF-8 SSE</li>
+          <li>✓ Workaround QAIRT — Fix bug KV <code>reset()</code> tramite <code>longcontext sliding-window</code> in <code>genie_config.json</code></li>
+          <li>✓ Step 3.3a — Script <code>start/stop/status_server.sh</code> anti-Doze reversibili (init 3875 ms)</li>
+          <li>○ Step 3.3b — Fix Bug #3 post-Stop (<code>GENIE_DIALOG_ACTION_ABORT</code>) e allineamento <code>safe_limit = 3936</code></li>
+          <li>○ Step 3.3c — Test cavo USB scollegato/schermo spento, VS Code (Continue/Cline/Cursor) e verifica <code>stop_server.sh</code></li>
         </ul>
-        <span class="status pending-label">DA COMPLETARE</span>
+        <span class="status pending-label">IN CORSO</span>
+      </div>
+    </article>
+
+    <article class="timeline-item pending">
+      <span class="timeline-marker">04</span>
+      <div>
+        <small>MODULE 04 · NEXT</small>
+        <h3>Estensioni IDE &amp; Ottimizzazioni</h3>
+        <p>Miglioramenti opzionali post-stabilità.</p>
+        <ul>
+          <li>○ Parsing strutturato <code>&lt;tool_call&gt;</code> in risposta OpenAI nativa per Cline/agenti</li>
+          <li>○ Valutazione riuso prefisso KV tramite <code>GENIE_DIALOG_SENTENCE_REWIND</code></li>
+        </ul>
+        <span class="status pending-label">PIANIFICATO</span>
       </div>
     </article>
 
@@ -563,8 +628,7 @@ npu-local</code></pre>
   </div>
   <p>Technical documentation · Snapdragon 8 Gen 3 · Hexagon V75</p>
   <small>
-    Metriche e specifiche riportate dalla documentazione del progetto.
-    Il Modulo 3 è ancora pianificato.
+    Documentazione allineata a plane.md · QAIRT 2.50.0.260828 · Genie C API 1.20.0 · NDK r30.
   </small>
   <small class="copyright">STATIC DOCUMENTATION · GITHUB PAGES</small>
 </footer>

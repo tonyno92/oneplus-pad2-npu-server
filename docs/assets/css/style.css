@@ -267,6 +267,7 @@ code { color: #b8d9ff; font: 12px/1.8 ui-monospace,monospace; }
 .method { display: inline-block; padding: 3px 7px; margin-right: 12px; border-radius: 4px; font-size: 10px; font-weight: 900; }
 .get { background: #174f41; color: #6cf1bd; }
 .post { background: #243c69; color: #8dbbff; }
+.options { background: #2c2548; color: #c7b5ff; }
 .clean-list { padding-left: 18px; color: var(--muted); font-size: 13px; }
 .clean-list li { padding: 5px 0; }
 
