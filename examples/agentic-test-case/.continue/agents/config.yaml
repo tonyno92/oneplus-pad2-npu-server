@@ -1,0 +1,29 @@
+name: Android NPU OpenAI Coding
+version: 1.0.0
+schema: v1
+models:
+  - name: Qwen3-4b
+    provider: openai
+    apiBase: http://192.168.10.166:8080/v1
+    model: qwen3-4b-instruct-2507-npu
+    apiKey: npu-local
+    capabilities:
+      - tool_use
+      - image_input
+    roles:
+      - chat
+      - edit
+      - apply
+
+  #- name: Qwen3-4b Autocomplete
+  #  provider: openai
+  #  model: qwen3-4b-instruct-2507-npu
+  #  apiKey: npu-local
+  #  roles:
+  #    - autocomplete
+  #  autocompleteOptions:
+  #    debounceDelay: 300
+  #    maxPromptTokens: 1024
+  #    onlyMyCode: true
+  #    useImports: true
+  #    useRecentlyEdited: true

@@ -1,0 +1,66 @@
+{
+    "dialog": {
+        "version": 1,
+        "type": "basic",
+        "context": {
+            "version": 1,
+            "size": 4096,
+            "n-vocab": 151936,
+            "bos-token": 151643,
+            "eos-token": 151645
+        },
+        "sampler": {
+            "version": 1,
+            "seed": -1,
+            "temp": 0.7,
+            "top-k": 40,
+            "top-p": 0.9
+        },
+        "tokenizer": {
+            "version": 1,
+            "path": "tokenizer.json"
+        },
+        "engine": {
+            "version": 1,
+            "n-threads": 3,
+            "longcontext": {
+                "version": 1,
+                "type": "sliding-window",
+                "sliding-window": {
+                    "version": 1,
+                    "window-size": 4096
+                }
+            },
+            "backend": {
+                "version": 1,
+                "type": "QnnHtp",
+                "QnnHtp": {
+                    "version": 1,
+                    "use-mmap": true,
+                    "spill-fill-bufsize": 0,
+                    "mmap-budget": 0,
+                    "poll": true,
+                    "cpu-mask": "0xe0",
+                    "kv-dim": 128,
+                    "allow-async-init": false,
+                    "pos-id-dim": 64,
+                    "rope-theta": 5000000
+                },
+                "extensions": "htp_backend_ext_config.json"
+            },
+            "model": {
+                "version": 1,
+                "type": "binary",
+                "binary": {
+                    "version": 1,
+                    "ctx-bins": [
+                        "qwen3_4b_instruct_2507_part1_of_4.bin",
+                        "qwen3_4b_instruct_2507_part2_of_4.bin",
+                        "qwen3_4b_instruct_2507_part3_of_4.bin",
+                        "qwen3_4b_instruct_2507_part4_of_4.bin"
+                    ]
+                }
+            }
+        }
+    }
+}

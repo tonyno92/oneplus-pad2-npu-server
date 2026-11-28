@@ -1,0 +1,22 @@
+# This is an example configuration file
+# To learn more, see the full config.yaml reference: https://docs.continue.dev/reference
+name: Local NPU Agent
+version: 1.0.0
+schema: v1
+
+# Define which models can be used
+# https://docs.continue.dev/customization/models
+models:
+  - name: "Qwen3 4B NPU (Pad 2)"
+    provider: openai
+    model: "qwen3-4b-instruct-2507-npu"
+    apiBase: "http://192.168.10.166:8080/v1"
+    apiKey: "npu-local"
+    #roles:
+    #  - chat
+    #  - edit
+    #  - apply
+    #defaultCompletionOptions:
+    #  contextLength: 4096
+    #  maxTokens: 1024
+    #  temperature: 0.2

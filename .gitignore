@@ -1,0 +1,6 @@
+/ndk/
+/qairt/
+*.zip
+*.bin
+npu-openai-server/build/
+.venv
