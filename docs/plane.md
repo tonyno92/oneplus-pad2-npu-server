@@ -1,6 +1,6 @@
 # Piano & Documentazione Tecnica (`plane_v2.md`): OnePlus Pad 2 come Server OpenAI NPU-Only (Snapdragon 8 Gen 3)
 
-> **Single Source of Truth — Stato Sessione:** Moduli 1 e 2 completati; Modulo 3 operativo in LAN (streaming SSE/JSON e chat multi-turno lunga funzionanti con workaround `longcontext` su `genie_config.json`, persistenza anti-Doze attiva). **Unico problema aperto prima del Modulo 4:** blocco delle richieste successive dopo la pressione del tasto **Stop** in streaming (`GENIE_DIALOG_ACTION_ABORT`).
+> **Single Source of Truth — Stato Sessione:** Moduli 1 e 2 completati; Modulo 3 operativo in LAN (streaming SSE/JSON e chat multi-turno lunga funzionanti con workaround `longcontext` su `genie_config.json`, persistenza anti-Doze attiva).
 
 ---
 
@@ -1505,24 +1505,11 @@ int main(int argc, char* argv[]) {
 - [x] **Modulo 3.3 (parziale):** Script `start_server.sh`, `stop_server.sh`, `status_server.sh` con anti-Doze reversibile (`init 3875 ms`, `GET /health` e `GET /v1/models` OK).
 
 ### Prossimi Passi Esatti (Da Eseguire Subito)
-- [ ] **1. Risolvere Bug #3 (Blocco post-Stop in streaming):** Quando si preme **Stop** su Alpaca durante `stream: true`, le richieste successive non ricevono più risposta e richiedono il riavvio del server.
-  - **Azione immediata A — Raccogliere log dal tablet:** riprodurre lo Stop durante lo streaming su Alpaca + inviare una seconda richiesta e incollare `tail -n 50 /data/local/tmp/npu_llm/server.log` (per verificare se resta appeso `npu_mutex` dentro `GenieDialog_query` o se la seconda query fallisce in `Genie`).
-  - **Azione immediata B — Ispezionare `GENIE_DIALOG_ACTION_ABORT` nei sorgenti QAIRT `2.50.0.260828` su Fedora:**
-    ```bash
-    export QAIRT_SDK="/home/antoniopassaro/Scaricati/qnn_workspace/qairt/2.50.0.260828"
-    GENIE_SRC="$QAIRT_SDK/examples/Genie/Genie/src"
-
-    grep -rn -C 12 "ACTION_ABORT\|signalAction\|m_abort\|abortQuery\|Dialog::abort" \
-      "$GENIE_SRC/GenieDialog.cpp" \
-      "$GENIE_SRC/Dialog.cpp" \
-      "$GENIE_SRC/qualla/dialog.cpp" \
-      "$GENIE_SRC/qualla/dialogs/basic.cpp" | head -n 95
-    ```
-- [ ] **2. Allineare `safe_limit` al `cache_budget` reale (`3968`):** aggiornare in `npu-openai-server.cpp` la riga `safe_limit` da `ctx.context_size - 64` (`4032`) a `ctx.context_size - 160` (`3936`) e ricompilare/deployare insieme al fix del Bug #3.
-- [ ] **3. Completare Modulo 3.3 (Test Persistenza & IDE):**
+- [ ] **1. Allineare `safe_limit` al `cache_budget` reale (`3968`):** aggiornare in `npu-openai-server.cpp` la riga `safe_limit` da `ctx.context_size - 64` (`4032`) a `ctx.context_size - 160` (`3936`) e ricompilare/deployare.
+- [ ] **2. Completare Modulo 3.3 (Test Persistenza & IDE):**
   - Test `GET /health` con **cavo USB scollegato e schermo spento** dopo 1–2 minuti.
   - Test end-to-end da **VS Code (Continue / Cline / Cursor)** con contesti codice e pulsante Stop.
   - Verifica ciclo completo `stop_server.sh` (ripristino `Doze=1` e `wifi_sleep_policy` originali).
-- [ ] **4. Modulo 4 (Estensioni Opzionali post-stabilità):**
+- [ ] **3. Modulo 4 (Estensioni Opzionali post-stabilità):**
   - Parsing strutturato `<tool_call>...</tool_call>` in risposta OpenAI nativa `tool_calls` per Cline/agenti.
   - Valutazione riuso prefisso KV cache tramite `GENIE_DIALOG_SENTENCE_REWIND` (solo se compatibile senza ricadere nel bug di `updateKV`).
