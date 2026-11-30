@@ -1,0 +1,16 @@
+{
+  "models": [
+    {
+      "title": "Qwen3-4B NPU (OnePlus Pad 2)",
+      "provider": "openai",
+      "model": "qwen3-4b-instruct-2507-npu",
+      "apiBase": "http://192.168.10.166:8080/v1",
+      "apiKey": "npu-local",
+      "contextLength": 4096,
+      "completionOptions": {
+        "temperature": 0.2,
+        "maxTokens": 1024
+      }
+    }
+  ]
+}

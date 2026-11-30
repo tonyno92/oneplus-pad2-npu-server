@@ -4,69 +4,93 @@
   <strong>Local AI. Powered by Hexagon V75.</strong>
 </p>
 
-Open-source technical project documenting the transformation of
-the OnePlus Pad 2 into a local OpenAI-compatible inference server.
+Open-source technical project documenting the transformation of the **OnePlus Pad 2** into a local OpenAI-compatible inference server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`), running **exclusively on the Qualcomm Hexagon V75 NPU**.
 
-## Hardware
+## Hardware & Stack
 
 | Component | Specification |
 |---|---|
 | Device | OnePlus Pad 2 |
-| SoC | Snapdragon 8 Gen 3 |
-| SoC model | 57 |
-| NPU | Hexagon V75 HTP |
+| SoC | Snapdragon 8 Gen 3 (`SM8650`, `soc_model: 57`) |
+| NPU | Hexagon V75 HTP (HMX + HVX + VTCM) |
 | RAM | 16 GB LPDDR5X |
-| Model | Qwen3-4B-Instruct-2507 |
-| Quantization | W4A16 |
-| Runtime | QAIRT + QNN HTP + Genie |
+| Model | `Qwen3-4B-Instruct-2507` (`W4A16`, 4 shards, 3.02 GB) |
+| Runtime | QAIRT `2.50.0.260828` + QNN HTP + Genie C API `1.20.0` |
+| Host Build | Fedora 44 native + Android NDK r30 (`-static-libstdc++`) |
 
-## Reported benchmarks
+## Reported Benchmarks
 
-| Metric | Result |
-|---|---:|
-| Prefill | 356.51 tok/s |
-| Decode | 18.27 tok/s |
-| TTFT | 75.75 ms |
-| Initialization | 5.20 s |
+| Metric | Result | Notes |
+|---|---:|---|
+| Prefill | 356.51 tok/s | `prompt_ar128` (HMX) |
+| Decode | 18.27 tok/s | `token_ar1` (LPDDR5X) |
+| TTFT | 75.75 ms | Time To First Token |
+| Daemon Init | 3.88 s | `npu-openai-server` (`3875 ms`, ~328 MB DMA-BUF) |
+| CLI Init | 5.20 s | `genie-t2t-run` |
 
-These are project-reported measurements, not independently
-verified benchmark results.
+These are project-reported measurements on the target device, not independently verified benchmark results.
 
-## Project progress
+## Project Progress
 
-- [x] Architecture
-- [x] Model compilation
-- [x] Native Android NPU runtime
-- [ ] Native OpenAI-compatible HTTP server
-- [ ] LAN integration testing
+- [x] Architecture & NPU-only design
+- [x] Model quantization & AOT compilation (40 CompileJob + 4 LinkJob)
+- [x] Native Android NPU runtime & `profile.json` benchmarks
+- [x] Native OpenAI-compatible HTTP/SSE C++ server (`src/npu-openai-server.cpp`)
+- [x] Multi-turn KV stability workaround (`longcontext` `sliding-window` in `configs/genie_config.json`)
+- [ ] Fix streaming Stop/Abort recovery (`GENIE_DIALOG_ACTION_ABORT`) & IDE LAN validation (Continue / Cline / Cursor)
+- [ ] Native `tool_calls` response parsing for coding agents
 
 ## Architecture
 
-LAN client → C++ HTTP daemon → Genie → QNN HTP → Hexagon V75.
+```text
+LAN Client (VS Code / Continue / Cursor / Cline / Alpaca)
+   │  HTTP/1.1 JSON + SSE (:8080)
+   ▼
+npu-openai-server (Android ARM64 native daemon, NDK r30, std::mutex)
+   │  Genie C API 1.20.0
+   ▼
+libGenie.so (Tokenizer + Sampler + InferenceScheduler + longcontext)
+   │  QNN HTP API
+   ▼
+QNN HTP Runtime + FastRPC (/dev/fastrpc-cdsp)
+   ▼
+Hexagon V75 NPU (HMX / HVX / VTCM, Unsigned PD — NPU-only, zero CPU/GPU fallback)
+```
 
-The design requirement is NPU-only inference, without CPU/GPU
-inference fallback.
+## Quickstart (Build, Deploy & Test)
 
-## Documentation
+```bash
+# 1. Bootstrap missing large external dependencies (NDK r30, QAIRT, 4 .bin shards)
+./scripts/setup_env.sh --qairt-zip /path/to/v2.50.0.260828.zip --release-tag <TAG>
 
-- [Architecture](docs/ARCHITECTURE.md)
-- [Build guide](docs/BUILD_GUIDE.md)
-- [Android deployment](docs/ANDROID_DEPLOYMENT.md)
-- [OpenAI API](docs/OPENAI_API.md)
-- [Troubleshooting](docs/TROUBLESHOOTING.md)
+# 2. Read-only environment verification
+make check     # or ./scripts/check_deploy.sh
 
-## Website
+# 3. Cross-compile, deploy to /data/local/tmp/npu_llm/, and restart daemon
+make all       # or ./scripts/build_deploy.sh -y --restart
 
-The project website is deployed through GitHub (see docs folder).
+# 4. Run end-to-end API & regression tests
+make test      # or ./scripts/test_api.sh
+```
 
-## GitHub Pages
+## AI-Agent Ready ("Plug & Play")
 
-Repository name:
+This repository is structured for direct collaboration with AI coding agents (**Codex, Claude Code, Cursor, Cline, GitHub Copilot**):
+- **`AGENTS.md`** (plus `CLAUDE.md`, `.clinerules`, `.cursor/rules/`, `.github/copilot-instructions.md`): universal entrypoints with architecture, constraints, and canonical commands.
+- **`.agents/rules/`**: hard constraints (NPU-only, QAIRT `2.50.0.260828` verified quirks, docs synchronization).
+- **`.agents/skills/`**: step-by-step workflows (`build-deploy-npu`, `inspect-qairt-sdk`, `test-openai-api`, `sync-project-docs`).
+- **`checkpoints_ai_agent/`**: session checkpoints (`checkpoint_v2.0.md` is current).
 
-`oneplus-pad2-npu-server`
+## Documentation & Website
 
-Configure GitHub Pages to use GitHub Actions.
-Every push to main triggers the deployment workflow.
+- [Project Website (GitHub Pages)](docs/index.html)
+- [Full Technical Plan (`plane_v2.md`)](docs/plane_v2.md)
+- [Client Config Templates](configs/clients/)
+- [AI Agent Entrypoint](AGENTS.md)
+
+Repository: `oneplus-pad2-npu-server` (GitHub Pages served from `docs/`).
+
+---
 
 # Project Prerequisites and External Dependencies
 
@@ -74,36 +98,21 @@ Every push to main triggers the deployment workflow.
 
 ### Why it cannot be uploaded to GitHub
 
-It exceeds GitHub's repository size limits and individual file size limits due to the LLVM toolchain (>100 MB per file) [1].
+It exceeds GitHub's repository size limits and individual file size limits due to the LLVM toolchain (>100 MB per file).
 
 ### Why it is required
 
-Provides:
-- The `aarch64-linux-android28-clang++` cross-compiler.
-- The Bionic ARM64 sysroot.
-
-Required to compile:
-- `src/npu-openai-server.cpp`
-- `tests/smoke/test_genie_link.cpp`
-
-Compilation takes place natively on Linux using `-static-libstdc++`, without depending on `libc++_shared.so`.
+Provides the `aarch64-linux-android28-clang++` cross-compiler and the Bionic ARM64 sysroot required to compile `src/npu-openai-server.cpp` and `tests/smoke/test_genie_link.cpp` natively on Linux using `-static-libstdc++`, without depending on `libc++_shared.so`.
 
 ### What to download — Official links
 
-1. **Official Android NDK download page:**  
-   https://developer.android.com/ndk/downloads [1]
-
-2. **Direct Linux x86_64 download:**  
-   `android-ndk-r30-linux.zip` (~738 MB)  
-   SHA1: `5107f898313790e449e87eee2183d9a20602dee9`  
-   https://dl.google.com/android/repository/android-ndk-r30-linux.zip [1][2]
-
-3. **Official GitHub releases mirror:**  
-   https://github.com/android/ndk/releases [3]
+1. **Official Android NDK download page:** https://developer.android.com/ndk/downloads
+2. **Direct Linux x86_64 download (`android-ndk-r30-linux.zip`, ~738 MB, SHA1 `5107f898313790e449e87eee2183d9a20602dee9`):** https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+3. **Official GitHub releases mirror:** https://github.com/android/ndk/releases
 
 ### Installation location
 
-Extract the archive inside `ndk/` so that the following exact path is available:
+Run `./scripts/setup_env.sh` (downloads & verifies SHA1 automatically) or extract into `ndk/` so that the following exact path is available:
 
 ```text
 <repo>/ndk/android-ndk-r30/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++
@@ -117,83 +126,29 @@ Extract the archive inside `ndk/` so that the following exact path is available:
 
 ### Why it cannot be uploaded to GitHub
 
-- It occupies several GB.
-- It contains libraries larger than 100 MB.
-- It is subject to Qualcomm's proprietary license (`LICENSE.pdf`).
-
-Therefore, it cannot be redistributed in a public repository.
+- It occupies several GB and contains libraries larger than 100 MB.
+- It is subject to Qualcomm's proprietary license (`LICENSE.pdf`) and cannot be redistributed in a public repository.
 
 ### Why it is required
 
-It provides three essential components:
-
-**1. Genie C headers**
-
-```text
-include/Genie/GenieDialog.h
-include/Genie/GenieSampler.h
-include/Genie/GenieTokenizer.h
-include/Genie/GenieLog.h
-include/Genie/GenieCommon.h
-```
-
-**2. ARM64 runtime libraries**
-
-Required for linking and execution on the tablet:
-
-```text
-lib/aarch64-android/libGenie.so
-lib/aarch64-android/libQnnHtp.so
-lib/aarch64-android/libQnnSystem.so
-lib/aarch64-android/libQnnHtpNetRunExtensions.so
-lib/aarch64-android/libQnnHtpV75Stub.so
-```
-
-Also includes the Hexagon V75 skeleton:
-
-```text
-lib/hexagon-v75/unsigned/libQnnHtpV75Skel.so
-```
-
-**3. Reference source code**
-
-```text
-examples/Genie/Genie/src/
-```
-
-Used to verify:
-- C function signatures.
-- Internal `InferenceScheduler` behavior.
-- Internal `KVManager` behavior.
+1. **Genie C headers (`include/Genie/`):** `GenieDialog.h`, `GenieSampler.h`, `GenieTokenizer.h`, `GenieLog.h`, `GenieCommon.h`.
+2. **ARM64 & Hexagon V75 runtime libraries:** `lib/aarch64-android/{libGenie.so,libQnnHtp.so,libQnnSystem.so,libQnnHtpNetRunExtensions.so,libQnnHtpV75Stub.so}` and `lib/hexagon-v75/unsigned/libQnnHtpV75Skel.so`.
+3. **Reference source code (`examples/Genie/Genie/src/`):** used to verify C function signatures and internal `InferenceScheduler` / `KVManager` behavior.
 
 ### What to download — Official links
 
-1. **Official Qualcomm QAIRT portal:**  
-   https://www.qualcomm.com/developer/software/qualcomm-ai-runtime-sdk [4]
-
-2. **Qualcomm Package Manager (QPM3):**  
-   https://qpm.qualcomm.com/#/main/tools/details/Qualcomm_AI_Runtime_SDK [5][6]
-
-   Requires a free Qualcomm ID.
-
-3. **Qualcomm Software Center (Community Edition):**  
-   https://softwarecenter.qualcomm.com/ [7][8]
-
-   Select version `2.50.0.260828`, matching the Context Binaries.
-
-   Direct download URL pattern:
-
-   https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/2.50.0.260828/v2.50.0.260828.zip [7][8]
+1. **Official Qualcomm QAIRT portal:** https://www.qualcomm.com/developer/software/qualcomm-ai-runtime-sdk
+2. **Qualcomm Package Manager (QPM3, free Qualcomm ID):** https://qpm.qualcomm.com/#/main/tools/details/Qualcomm_AI_Runtime_SDK
+3. **Qualcomm Software Center (Community Edition, version `2.50.0.260828`):** https://softwarecenter.qualcomm.com/
+   *(Direct URL pattern: `https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/2.50.0.260828/v2.50.0.260828.zip`)*
 
 ### Installation location
 
-Extract the ZIP archive into the repository root, resulting in:
+Extract via `./scripts/setup_env.sh --qairt-zip /path/to/v2.50.0.260828.zip` (or manually) so the directory exists at:
 
 ```text
 <repo>/qairt/2.50.0.260828/
 ```
-
-After extraction, delete the original `.zip` file.
 
 ---
 
@@ -201,165 +156,33 @@ After extraction, delete the original `.zip` file.
 
 ### Why they cannot be uploaded directly to standard Git
 
-Their combined size is **3.02 GB**:
-
-| File | Size |
-|---|---:|
-| `part1` | 743 MB |
-| `part2` | 632 MB |
-| `part3` | 632 MB |
-| `part4` | 1,011 MB |
-| **Total** | **3.02 GB** |
-
-Each file exceeds GitHub's strict 100 MB individual file limit (`GH001`).
+Their combined size is **3.02 GB** (`part1`: 743 MB, `part2`: 632 MB, `part3`: 632 MB, `part4`: 1,011 MB) — each file exceeds GitHub's 100 MB limit (`GH001`).
 
 ### Why they are required
 
-These are AOT-compiled, W4A16-quantized computation graphs specifically designed for:
-
-- Snapdragon 8 Gen 3.
-- SM8650.
-- Hexagon V75.
-
-They contain 10 static shapes each:
-
-- `prompt_ar128`
-- `token_ar1`
-- Buckets `cl512` through `cl4096`.
-
-They are essential for running the model on the NPU without CPU/GPU fallback.
+AOT-compiled, `W4A16`-quantized computation graphs for Snapdragon 8 Gen 3 (`SM8650` / Hexagon V75), 10 static shapes each (`prompt_ar128`, `token_ar1`, buckets `cl512..cl4096`).
 
 ### How to obtain them
 
-There are two available options.
-
-#### Option 1 — Recommended: GitHub Releases
-
-For users cloning the repository:
-
-1. Create a GitHub Release in the repository:
-
-   https://github.com/tonyno92/oneplus-pad2-npu-server
-
-2. Attach all four `.bin` files.
-
-The maximum individual GitHub Release asset size is 2 GiB, so all four files fit within the limit.
-
-#### Option 2 — Regenerate using Qualcomm AI Hub
-
-Official resources:
-
-1. **Qualcomm AI Hub model page:**  
-   https://aihub.qualcomm.com/models/qwen3_4b_instruct_2507 [9]
-
-2. **Qualcomm AI Hub Workbench:**  
-   https://workbench.aihub.qualcomm.com/ [10]
-
-3. **Qualcomm pre-exported repository on Hugging Face:**  
-   https://huggingface.co/qualcomm/Qwen3-4B-Instruct-2507 [11][12]
-
-Run:
-
-```bash
-python3 scripts/model/link_and_download.py
-```
-
-Configure the following:
-- Target: Samsung Galaxy S24 (Family).
-- Hardware: SM8650 / V75.
-- QAIRT: `2.50.0.260828`.
+1. **Option 1 — GitHub Releases (recommended):** download from Releases of `https://github.com/tonyno92/oneplus-pad2-npu-server` via `./scripts/setup_env.sh --release-tag <TAG>`.
+2. **Option 2 — Regenerate via Qualcomm AI Hub:**
+   - Model page: https://aihub.qualcomm.com/models/qwen3_4b_instruct_2507
+   - Workbench: https://workbench.aihub.qualcomm.com/
+   - Hugging Face reference: https://huggingface.co/qualcomm/Qwen3-4B-Instruct-2507
+   - Run `python3 scripts/model/link_and_download.py` targeting **Samsung Galaxy S24 (Family)** (`SM8650 / V75`) and QAIRT `2.50.0.260828`.
 
 ### Installation location
 
-Copy all four `.bin` files into `genie_bundle_qwen3/`, alongside the already tracked files:
-
-```text
-tokenizer.json
-vocab.json
-merges.txt
-added_tokens.json
-special_tokens_map.json
-tokenizer_config.json
-```
-
-Final directory structure:
-
-```text
-<repo>/genie_bundle_qwen3/
-├── tokenizer.json
-├── vocab.json
-├── merges.txt
-├── added_tokens.json
-├── special_tokens_map.json
-├── tokenizer_config.json
-├── qwen3_4b_instruct_2507_part1_of_4.bin
-├── qwen3_4b_instruct_2507_part2_of_4.bin
-├── qwen3_4b_instruct_2507_part3_of_4.bin
-└── qwen3_4b_instruct_2507_part4_of_4.bin
-```
-
-To deploy to a new tablet, simply run:
-
-```bash
-./scripts/deploy.sh --with-model
-```
+Place the four `.bin` files in `genie_bundle_qwen3/` alongside the tracked tokenizer files (`tokenizer.json`, `vocab.json`, `merges.txt`, `added_tokens.json`, `special_tokens_map.json`, `tokenizer_config.json`), then deploy to a new tablet with `./scripts/deploy.sh --with-model`.
 
 ---
 
 ## D. Android SDK Platform-Tools (`adb`) — Fedora System Prerequisite
 
-### Why it is not included in the repository
-
-It is a host system utility, not a project dependency that belongs in the repository.
-
-### Why it is required
-
-It allows you to:
-- Transfer binaries and model files to the OnePlus Pad 2.
-- Manage `start_server.sh`.
-- Manage `stop_server.sh`.
-
-### Installation
-
-Two installation methods are available.
-
-**Option 1 — Fedora system package (recommended):**
-
-```bash
-sudo dnf install android-tools
-```
-
-**Option 2 — Android SDK Command-line Tools / Android Studio:**
-
-Install Platform-Tools in:
-
-```text
-$HOME/Android/Sdk/platform-tools/adb
-```
-
-This location is already searched automatically by:
-
-```bash
-scripts/env.sh
-```
-
----
-
-## General Summary
-
-| Component | Approximate size | Installation location |
-|---|---:|---|
-| Android NDK r30 | 738 MB | `ndk/android-ndk-r30/` |
-| Qualcomm QAIRT 2.50.0 | Several GB | `qairt/2.50.0.260828/` |
-| 4 Context Binary shards | 3.02 GB | `genie_bundle_qwen3/` |
-| Android Platform-Tools | Variable | Fedora system installation |
-
-**Important:** The NDK, QAIRT SDK, and Context Binary files must be obtained separately and placed in their respective directories. `adb`, on the other hand, must be installed directly on the Fedora host system.
+- **Option 1 (recommended on Fedora):** `sudo dnf install android-tools`
+- **Option 2 (Android SDK):** install into `$HOME/Android/Sdk/platform-tools/adb` (auto-detected by `scripts/env.sh`).
 
 ## Disclaimer
 
-Independent community project. Not officially affiliated with
-OnePlus or Qualcomm.
-
-Qualcomm SDKs and model artifacts are not included.
-Check their licenses before downloading or redistributing.
+Independent community project. Not officially affiliated with OnePlus or Qualcomm.
+Qualcomm SDKs and model artifacts are not included; check their licenses before downloading or redistributing.

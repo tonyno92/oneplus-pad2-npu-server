@@ -1,0 +1,12 @@
+---
+description: Regole core e vincoli architetturali per OnePlus Pad 2 NPU Server
+alwaysApply: true
+---
+
+Leggi e applica `AGENTS.md` e tutti i file in `.agents/rules/*.md`.
+Regole chiave non negoziabili:
+1. NPU-ONLY: solo `QnnHtp` + `libGenie.so` (QAIRT `2.50.0.260828`, Genie C API `1.20.0`) su `SM8650 / Hexagon V75`. Mai `llama.cpp`, Termux CPU/GPU o app APK Gradle.
+2. Compilazione nativa su Fedora 44 con Android NDK r30 (`aarch64-linux-android28-clang++ -std=c++17 -O2 -static-libstdc++`).
+3. Mantieni `"longcontext"` (`sliding-window`) in `configs/genie_config.json` (aggira bug reset KV `qnn-htp.cpp:395`).
+4. Nel provider `set_chunked_content_provider` di `cpp-httplib`, mai catturare variabili locali `[&]` dallo stack dell'handler HTTP e gestire sempre UTF-8 parziali (`utf8_carry` + `error_handler_t::replace`).
+5. Prima di concludere modifiche a `src/` o `configs/`, verifica con `./scripts/build.sh` e (se dispositivo collegato) `./scripts/test_api.sh`.

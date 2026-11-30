@@ -1,32 +1,23 @@
-# Toolchain & SDK pesanti (restano in locale nel workspace)
+# Residui temporanei, backup e log
+.venv/
+*.zip
+*.tar.gz
+*.tar.xz
+*.log
+*.old
+*.old*
+*.bak
+__pycache__/
+*.pyc
+tmp*.aimet/
+torchinductor_*/
+.setup_tmp/
+
+# SDK esterni >100 MB (mantiene i README.md descrittivi su GitHub)
 ndk/*
 !ndk/README.md
 qairt/*
 !qairt/README.md
-*.zip
-*.tar.gz
-*.tar.xz
 
-# Ambiente venv compilazione modello Qualcomm HUB
-.venv
-
-# Pesi modello e bundle binari (restano in locale / sul device)
+# Shard modello >100 MB (gestiti via GitHub Releases / AI Hub)
 genie_bundle_qwen3/*.bin
-genie_bundle_qwen3/*.json
-genie_bundle_qwen3/*.txt
-!configs/**/*.json
-
-# Output di compilazione e backup editor
-build/
-npu-openai-server/build/
-*.old
-*.old*
-*.bak
-*.log
-
-# Residui AI Hub / PyTorch
-tmp*.aimet/
-tmp*.aimet.zip
-torchinductor_*/
-__pycache__/
-*.pyc
