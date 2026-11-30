@@ -9,7 +9,7 @@ Trasformare un **OnePlus Pad 2** in un server locale in LAN compatibile con le A
 Il progetto è articolato in moduli:
 - **Moduli 1 e 2 (Completati):** preparazione, quantizzazione, sharding, configurazione NPU e validazione benchmark del modello `Qwen3-4B-Instruct-2507` con stack Qualcomm QAIRT / Genie SDK sul tablet.
 - **Modulo 3 (In fase finale di stabilizzazione):** sviluppo, cross-compilazione NDK su host Fedora 44 e deploy di `npu-openai-server.cpp` in `/data/local/tmp/npu_llm/`.
-- **Modulo 4 (Successivo):** validazione end-to-end in LAN con client target (Alpaca, Continue, Cursor, Cline) e rifiniture opzionali (es. parsing strutturato `tool_calls`, eventuale `GENIE_DIALOG_SENTENCE_REWIND`, avvio persistente).
+- **Modulo 4 (Successivo):** validazione end-to-end in LAN con client target (Alpaca, Continue, Cursor, Cline) e rifiniture (supporto `tool_calls` lato server, eventuale `GENIE_DIALOG_SENTENCE_REWIND`, avvio persistente).
 
 ---
 
@@ -145,7 +145,7 @@ Architettura implementata:
 - Endpoint `GET /health` (con `kv_occupancy`), `GET /v1/models`, `OPTIONS .*` (CORS), `POST /v1/chat/completions`.
 - **Sliding window applicativo sui `messages`:** conserva `system`/`developer` + turni più recenti; se supera il budget rimuove prima `tools` e poi i messaggi più vecchi (lasciando margine di risposta).
 - **Chiamata `prepare_dialog(...)`** (funzione libera): verifica `get_kv_occupancy`, chiama `ensure_dialog_reset` se residuo != 0, applica sampler (con `temp <= 0.001` mappato a greedy: `temp=0.01, top-k=1, top-p=1.0`), stop sequences e `GenieDialog_setMaxNumTokens`.
-- **Formattazione ChatML Qwen3** per `assistant.tool_calls` (`<tool_call>`) e `role: "tool"` (`<tool_response>`).
+- **Formattazione ChatML Qwen3** per input `assistant.tool_calls` (`<tool_call>`) e `role: "tool"` (`<tool_response>`).
 - **Streaming SSE sicuro:**
   - Bufferizzazione UTF-8 per sequenze multi-byte spezzate tra token (`trailing_incomplete_utf8_len` + `utf8_carry`) + `json::error_handler_t::replace`.
   - Bufferizzazione prefissi stop-sequence (`pending_sse` + `matching_stop_prefix_len`) per non emettere `<|im_end|>`/`<|endoftext|>` nei chunk SSE.
@@ -200,26 +200,30 @@ adb shell "chmod +x /data/local/tmp/npu_llm/npu-openai-server"
 
 ## 5. Prossimo Passo Immediato
 
-### Problema Aperto Attuale (Bug #3 — Blocco post-Stop durante lo streaming)
-La conversazione continua funziona senza più errori KV, **MA** se l'utente preme il tasto **Stop** su Alpaca mentre il modello sta scrivendo (`stream: true`), alla richiesta successiva **il server non risponde più** e va riavviato.
+### Obiettivo Attuale: Aggiungere il supporto delle `tool_calls` al server
+Attualmente il server gestisce solo in **input** la serializzazione dei messaggi storici con `assistant.tool_calls` e `role: "tool"` nel formato ChatML Qwen3, ma non accetta ancora le definizioni `tools` / `tool_choice` nella request né parsa e restituisce strutturalmente i blocchi `<tool_call>...</tool_call>` generati dal modello (necessari per agenti e client IDE come Cline, Continue e Cursor).
 
-### Ipotesi da Verificare Subito
-1. **Deadlock su `ctx.npu_mutex` / `watcher` / `cpp-httplib`:** la prima richiesta non esce da `GenieDialog_query` (o `watcher.join()`) dopo la disconnessione del socket, tenendo `npu_mutex` bloccato per tutte le richieste successive (oppure `sink.is_writable()` chiamato concorrentemente da due thread / socket non rilevato come chiuso).
-2. **Stato sporco in `libGenie.so` dopo `GENIE_DIALOG_ACTION_ABORT`:** `GenieDialog_signal(ctx.dialog, GENIE_DIALOG_ACTION_ABORT)` lascia un flag interno di abort/stato (`m_abort`, `State::failed()`, stato slot `InferenceScheduler`) che `GenieDialog_reset()` non ripristina.
+### Requisiti Tecnici da Implementare
+1. **Gestione `tools` e `tool_choice` nella request (`POST /v1/chat/completions`):**
+   - Estrarre `tools` (array di definizioni funzione OpenAI) e `tool_choice` (`"auto"`, `"none"`, `"required"`, o oggetto `{"type": "function", "function": {"name": "..."}}`).
+   - Iniettare le definizioni degli strumenti nel prompt di sistema secondo il template ChatML nativo di **Qwen3** (`# Tools` / `<tools>...</tools>` e istruzioni per emettere `<tool_call>{"name": ..., "arguments": ...}</tool_call>`), tenendo conto di `tool_choice` (es. se `"none"`, non iniettare `tools`).
+   - Integrare il conteggio dei token della sezione `tools` nello **sliding window applicativo** (mantenendo la regola esistente: se il prompt supera il budget, rimuovere prima `tools` e poi i messaggi più vecchi) e aggiornare `safe_limit` a `ctx.context_size - 160` (`3936`).
+2. **Parsing dell'output del modello (`stream: false`):**
+   - Intercettare i blocchi `<tool_call>...</tool_call>` (token speciale `<tool_call>=151657`, `</tool_call>=151658`) nell'output generato, separandoli dall'eventuale testo naturale (`content`) o blocco `<think>...</think>`.
+   - Parsare il JSON interno (`name` + `arguments`), serializzare `arguments` come stringa JSON valida secondo la specifica OpenAI, generare un `id` univoco (es. `call_<random_hex>`), popolare `message.tool_calls` (`[{"id": "...", "type": "function", "function": {"name": "...", "arguments": "..."}}]`), impostare `message.content = null` (se vuoto) e `finish_reason = "tool_calls"`.
+3. **Supporto streaming SSE per `tool_calls` (`stream: true`):**
+   - Gestire una macchina a stati durante lo streaming SSE per rilevare l'apertura `<tool_call>` senza inviarla come testo in `delta.content` (mantenendo la bufferizzazione dei prefissi parziali come già fatto per le stop-sequence).
+   - Al completamento di `</tool_call>`, parsare il JSON ed emettere i chunk delta OpenAI conformi su `delta.tool_calls` (`index`, `id`, `type: "function"`, `function.name`, `function.arguments`), chiudendo lo stream con `finish_reason = "tool_calls"`.
+   - Gestire eventuali JSON malformati generati dal modello con fallback sicuro su `content` senza far crashare la risposta.
 
 ### Azioni Immediate per Ripartire
-1. **Raccogliere il log della console del server sul tablet** durante la riproduzione (premere **Stop** in streaming su Alpaca, poi inviare un secondo messaggio) per vedere se la prima chiamata stampa `[KV/SSE]` o resta bloccata dentro `GenieDialog_query`.
-2. **Ispezionare nei sorgenti QAIRT `2.50.0.260828` su Fedora il comportamento di `GENIE_DIALOG_ACTION_ABORT`:**
+1. **Ispezionare `npu-openai-server.cpp` e il chat template nativo di Qwen3** nel bundle (`tokenizer_config.json` / `chat_template` in `/home/antoniopassaro/Scaricati/qnn_workspace/genie_bundle_qwen3/`) per allineare al 100% la formattazione `<tools>` / `<tool_call>` attesa dai pesi del modello:
    ```bash
-   export QAIRT_SDK="/home/antoniopassaro/Scaricati/qnn_workspace/qairt/2.50.0.260828"
-   GENIE_SRC="$QAIRT_SDK/examples/Genie/Genie/src"
-
-   grep -rn -C 12 "ACTION_ABORT\|signalAction\|m_abort\|abortQuery\|Dialog::abort" \
-     "$GENIE_SRC/GenieDialog.cpp" \
-     "$GENIE_SRC/Dialog.cpp" \
-     "$GENIE_SRC/qualla/dialog.cpp" \
-     "$GENIE_SRC/qualla/dialogs/basic.cpp" | head -n 95
+   export WS="/home/antoniopassaro/Scaricati/qnn_workspace"
+   grep -n -C 25 "tool_call\|tools\|render_chatml" "$WS/npu-openai-server/npu-openai-server.cpp"
+   cat "$WS/genie_bundle_qwen3/tokenizer_config.json" 2>/dev/null | head -n 60
    ```
-3. **Una volta risolto il Bug #3 (Stop/Abort):**
-   - Aggiornare `safe_limit` in `npu-openai-server.cpp` a `ctx.context_size - 160` (`3936`) e ricompilare.
-   - Passare al test con **VS Code (Continue / Cursor / Cline)**.
+2. **Implementare in `npu-openai-server.cpp`:**
+   - Iniezione `tools` / `tool_choice` nel builder ChatML + aggiornamento `safe_limit = ctx.context_size - 160` (`3936`).
+   - Parser `<tool_call>...</tool_call>` per `stream: false` e state-machine bufferizzata per `stream: true`.
+3. **Compilare, deployare e validare** con test `curl` (sia `stream: false` che `stream: true` con singolo e multiplo `tool_call`, più round-trip con `role: "tool"`) prima di passare ai test su **VS Code (Continue / Cursor / Cline)**.
