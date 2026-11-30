@@ -25,6 +25,7 @@
     <a href="#runtime">Runtime</a>
     <a href="#benchmark">Benchmark</a>
     <a href="#api">API</a>
+    <a href="#repo">Repo &amp; AI</a>
     <a href="#glossary">Glossario</a>
     <a href="#roadmap">Roadmap</a>
   </nav>
@@ -38,7 +39,7 @@
   <p class="hero-description">
     Trasformare OnePlus Pad 2 in un server di inferenza AI locale in LAN
     compatibile con le API OpenAI, sfruttando esclusivamente
-    Qualcomm Hexagon V75.
+    Qualcomm Hexagon V75, con automazione completa e struttura AI-Agent Plug &amp; Play.
   </p>
   <div class="hero-tags">
     <span>SM8650</span>
@@ -46,6 +47,7 @@
     <span>QAIRT 2.50</span>
     <span>GENIE 1.20.0</span>
     <span>W4A16</span>
+    <span>AI-AGENT READY</span>
   </div>
   <div class="hero-actions">
     <a class="button primary" href="#architecture">Esplora architettura ↗</a>
@@ -94,7 +96,7 @@
     <div class="arch-node">
       <small>02 · ANDROID USER SPACE (setsid daemon)</small>
       <h3>npu-openai-server</h3>
-      <p>C++17 · NDK r30 · std::mutex · ChatML · Sliding Window · UTF-8 SSE</p>
+      <p>src/npu-openai-server.cpp · C++17 · NDK r30 · std::mutex · ChatML · Sliding Window · UTF-8 SSE</p>
     </div>
     <div class="connector">↓ Genie C API 1.20.0</div>
     <div class="arch-node highlight">
@@ -118,7 +120,7 @@
 
   <div class="info-box">
     <b>Vincolo architetturale:</b>
-    l'inferenza utilizza esclusivamente <code>QnnHtp</code> senza fallback CPU/GPU e senza app APK (esecuzione da <code>/data/local/tmp/npu_llm/</code> con script anti-Doze reversibile).
+    l'inferenza utilizza esclusivamente <code>QnnHtp</code> senza fallback CPU/GPU e senza app APK (esecuzione da <code>/data/local/tmp/npu_llm/</code> con script anti-Doze reversibile in <code>scripts/device/</code>).
   </div>
 </section>
 
@@ -253,11 +255,11 @@
     </article>
   </div>
 
-  <h3 class="subheading">Configurazione hardware &amp; workaround KV</h3>
+  <h3 class="subheading">Configurazioni canoniche (<code>configs/</code>) &amp; workaround KV</h3>
 
   <div class="code-card">
     <div class="code-header">
-      htp_backend_ext_config.json
+      configs/htp_backend_ext_config.json
       <span>CONFIGURATION</span>
     </div>
     <pre><code>{
@@ -275,7 +277,7 @@
 
   <div class="code-card">
     <div class="code-header">
-      genie_config.json
+      configs/genie_config.json
       <span>UPDATED · LONGCONTEXT FIX</span>
     </div>
     <pre><code>{
@@ -437,19 +439,19 @@
   <h3 class="subheading">Parametri e meccanismi supportati</h3>
 
   <div class="spec-list panel">
-    <div><span>temperature</span><b>Sampler dinamico (<= 0.001 → greedy)</b></div>
+    <div><span>temperature</span><b>Sampler dinamico (&lt;= 0.001 → greedy)</b></div>
     <div><span>top_p / top_k / seed</span><b>Sampler dinamico via GenieSampler_applyConfig</b></div>
     <div><span>max_tokens / max_completion_tokens</span><b>Applicati con GenieDialog_setMaxNumTokens</b></div>
     <div><span>stream / stream_options.include_usage</span><b>SSE (con UTF-8 carry buffer) / JSON</b></div>
     <div><span>stop</span><b>Stop sequences native + filtro prefissi SSE</b></div>
-    <div><span>tools / tool_calls / role: tool</span><b>Formattazione ChatML &lt;tool_call&gt; / &lt;tool_response&gt;</b></div>
-    <div><span>Persistenza tablet</span><b>start_server.sh / stop_server.sh / status_server.sh</b></div>
+    <div><span>tools / tool_calls (input storico)</span><b>ChatML &lt;tool_call&gt; / &lt;tool_response&gt; (output parsing in Modulo 4)</b></div>
+    <div><span>Persistenza tablet</span><b>scripts/device/{start,stop,status}_server.sh</b></div>
   </div>
 
-  <h3 class="subheading">Configurazione attiva del client</h3>
+  <h3 class="subheading">Configurazione attiva del client (<code>configs/clients/</code>)</h3>
 
   <div class="code-card">
-    <div class="code-header">OPENAI CLIENT <span>ACTIVE LAN CONFIG</span></div>
+    <div class="code-header">OPENAI CLIENT · CONTINUE / CLINE / CURSOR / ALPACA <span>ACTIVE LAN CONFIG</span></div>
     <pre><code>Base URL:
 http://192.168.10.166:8080/v1
 
@@ -465,18 +467,79 @@ Context Length:
 
   <div class="info-box">
     <b>Stato operativo in LAN:</b>
-    il server è compilato, deployato in <code>/data/local/tmp/npu_llm/</code> e validato con <code>curl</code> e <b>Alpaca</b> sia in <code>stream: false</code> che in conversazioni lunghe <code>stream: true</code> (risolti i bug di <code>SIGSEGV</code> SSE e di overflow KV dopo turni lunghi).
+    il server è compilato, deployato in <code>/data/local/tmp/npu_llm/</code> e validato con <code>curl</code> e <b>Alpaca</b> sia in <code>stream: false</code> che in conversazioni lunghe <code>stream: true</code> (risolti i bug di <code>SIGSEGV</code> SSE e di overflow KV dopo turni lunghi). Template pronti disponibili in <code>configs/clients/</code>.
   </div>
 
   <div class="warning-box">
-    <b>Bug aperto (#3 — Priorità immediata):</b>
-    premendo il tasto <b>Stop</b> su Alpaca mentre il modello è in streaming (<code>stream: true</code>), le richieste successive non ricevono più risposta e richiedono il riavvio del server (indagine in corso tra deadlock <code>npu_mutex</code>/<code>cpp-httplib</code> e stato interno dopo <code>GENIE_DIALOG_ACTION_ABORT</code>). Da allineare inoltre <code>safe_limit</code> da <code>4032</code> a <code>3936</code>.
+    <b>Task aperti sul server:</b>
+    (1) Risoluzione <b>Bug #3</b>: premendo <b>Stop</b> su Alpaca durante <code>stream: true</code>, le richieste successive si bloccano fino al riavvio (<code>GENIE_DIALOG_ACTION_ABORT</code> / <code>npu_mutex</code>).
+    (2) Allineamento <code>safe_limit</code> da <code>4032</code> a <code>3936</code> (<code>4096 - 160</code>).
+    (3) Parsing strutturato di <code>&lt;tool_call&gt;</code> in risposta OpenAI nativa per agenti IDE.
+  </div>
+</section>
+
+<section class="section" id="repo">
+  <div class="section-heading">
+    <span class="eyebrow">07 / WORKSPACE, AUTOMATION &amp; AI AGENTS</span>
+    <h2>Repository Plug &amp; Play</h2>
+    <p>Struttura modulare con script centralizzati, fixture di test e regole/skill pronte per qualsiasi AI coding agent.</p>
+  </div>
+
+  <div class="grid-2">
+    <article class="panel">
+      <span class="panel-label">AUTOMATION &amp; STRUCTURE</span>
+      <h3>Script &amp; Moduli Host/Device</h3>
+      <ul class="clean-list">
+        <li><code>src/npu-openai-server.cpp</code> + <code>third_party/</code> (<code>httplib.h</code>, <code>json.hpp</code>)</li>
+        <li><code>scripts/env.sh</code> + <code>setup_env.sh</code> (bootstrap NDK r30, QAIRT, <code>.bin</code>)</li>
+        <li><code>scripts/check_deploy.sh</code> (verifica dry-run) &amp; <code>build.sh</code></li>
+        <li><code>scripts/deploy.sh</code> / <code>build_deploy.sh</code> (<code>-y --restart --with-model</code>)</li>
+        <li><code>scripts/test_api.sh</code> (suite HTTP, SSE UTF-8, multi-turno KV, Stop/Abort)</li>
+        <li><code>tests/</code> (<code>smoke/</code>, <code>prompts/</code>, <code>agentic/</code>) + <code>Makefile</code></li>
+      </ul>
+    </article>
+
+    <article class="panel">
+      <span class="panel-label">AI-AGENT READY</span>
+      <h3>Rules, Skills &amp; Checkpoint</h3>
+      <ul class="clean-list">
+        <li><code>AGENTS.md</code> + bridge <code>CLAUDE.md</code>, <code>.clinerules</code>, <code>.cursor/rules/</code>, <code>.github/copilot-instructions.md</code></li>
+        <li><code>.agents/rules/01-npu-only-constraints.md</code> (vincoli silicio &amp; toolchain)</li>
+        <li><code>.agents/rules/02-qairt-genie-quirks.md</code> (firme 1.20.0 &amp; bug noti SDK)</li>
+        <li><code>.agents/rules/03-docs-and-checkpoint-sync.md</code></li>
+        <li><code>.agents/skills/</code> (<code>build-deploy-npu</code>, <code>inspect-qairt-sdk</code>, <code>test-openai-api</code>, <code>sync-project-docs</code>)</li>
+        <li><code>checkpoints_ai_agent/checkpoint_v2.0.md</code> + <code>README.md</code> per ogni cartella</li>
+      </ul>
+    </article>
+  </div>
+
+  <div class="code-card">
+    <div class="code-header">
+      QUICKSTART · MAKEFILE &amp; SCRIPTS
+      <span>FEDORA 44 HOST</span>
+    </div>
+    <pre><code># 1. Bootstrap dipendenze esterne (&gt;100 MB escluse da Git)
+./scripts/setup_env.sh --qairt-zip ~/Scaricati/v2.50.0.260828.zip --release-tag &lt;TAG&gt;
+
+# 2. Controllo ambiente in sola lettura
+make check      # ./scripts/check_deploy.sh
+
+# 3. Cross-compilazione ARM64, deploy ADB e riavvio demone
+make all        # ./scripts/build_deploy.sh -y --restart
+
+# 4. Suite test automatica API + regressioni KV/Abort
+make test       # ./scripts/test_api.sh</code></pre>
+  </div>
+
+  <div class="info-box">
+    <b>Gestione asset pesanti su GitHub (<code>.gitignore</code>):</b>
+    <code>build/</code>, <code>configs/</code>, <code>genie_bundle_qwen3/tokenizer.json</code> e i <code>README.md</code> di ogni cartella sono tracciati su GitHub; solo <code>ndk/*</code>, <code>qairt/*</code> e <code>genie_bundle_qwen3/*.bin</code> (&gt; 100 MB / licenza Qualcomm) sono esclusi e ricostruibili via <code>scripts/setup_env.sh</code> secondo le istruzioni nel <code>README.md</code>.
   </div>
 </section>
 
 <section class="section" id="glossary">
   <div class="section-heading">
-    <span class="eyebrow">07 / KNOWLEDGE BASE</span>
+    <span class="eyebrow">08 / KNOWLEDGE BASE</span>
     <h2>Glossario tecnico</h2>
     <p>Le tecnologie e gli acronimi principali del progetto.</p>
   </div>
@@ -512,6 +575,7 @@ Context Length:
     <article class="term"><b>InferenceScheduler</b><p>Scheduler interno a QAIRT 2.50 per gestione slot KV e batching.</p></article>
     <article class="term"><b>longcontext</b><p>Modalità sliding-window di Genie usata per aggirare il bug di reset() KV.</p></article>
     <article class="term"><b>Doze / setsid</b><p>Gestione risparmio energetico Android e avvio demone persistente senza root.</p></article>
+    <article class="term"><b>AGENTS.md / Skills</b><p>Standard modulare in .agents/ con regole e workflow operativi per qualsiasi AI coding agent.</p></article>
 
   </div>
 </section>
@@ -519,7 +583,7 @@ Context Length:
 <section class="section" id="roadmap">
   <div class="section-heading">
     <div>
-      <span class="eyebrow">08 / PROJECT STATUS</span>
+      <span class="eyebrow">09 / PROJECT STATUS</span>
       <a class="button primary download-button"
        href="plane.md"
        download>
@@ -532,13 +596,13 @@ Context Length:
 
   <div class="progress-summary">
     <div>
-      <strong>85%</strong>
-      <span>Moduli 0–2 completi · Modulo 3 operativo in LAN (Step 3.3 in chiusura)</span>
+      <strong>88%</strong>
+      <span>Moduli 0–2 completi · Modulo 3 operativo in LAN + Repository AI-Agent Ready</span>
     </div>
     <div class="progress-track">
-      <span style="width:85%"></span>
+      <span style="width:88%"></span>
     </div>
-    <small>Prossimo blocco da risolvere: recovery post-Stop SSE (GENIE_DIALOG_ACTION_ABORT) + validazione VS Code.</small>
+    <small>Prossimi passi: fix Bug #3 (Stop/Abort SSE), safe_limit = 3936, validazione VS Code e supporto tool_calls.</small>
   </div>
 
   <div class="timeline">
@@ -577,14 +641,14 @@ Context Length:
       <span class="timeline-marker">03</span>
       <div>
         <small>MODULE 03 · IN CHIUSURA</small>
-        <h3>OpenAI API Server</h3>
-        <p>Demone C++17 nativo, endpoint OpenAI in LAN e persistenza su tablet.</p>
+        <h3>OpenAI API Server &amp; Automazione Repo</h3>
+        <p>Demone C++17 nativo, endpoint OpenAI in LAN, persistenza su tablet e suite script/AI-Agent.</p>
         <ul>
           <li>✓ Step 3.1 — Android NDK r30 su Fedora 44, smoke test <code>Genie C API 1.20.0</code></li>
           <li>✓ Step 3.2 — API OpenAI, sliding-window, <code>setMaxNumTokens</code>, KV occupancy, fix <code>SIGSEGV</code>/UTF-8 SSE</li>
-          <li>✓ Workaround QAIRT — Fix bug KV <code>reset()</code> tramite <code>longcontext sliding-window</code> in <code>genie_config.json</code></li>
+          <li>✓ Workaround QAIRT — Fix bug KV <code>reset()</code> tramite <code>longcontext sliding-window</code> in <code>configs/genie_config.json</code></li>
           <li>✓ Step 3.3a — Script <code>start/stop/status_server.sh</code> anti-Doze reversibili (init 3875 ms)</li>
-          <li>○ Step 3.3b — Fix Bug #3 post-Stop (<code>GENIE_DIALOG_ACTION_ABORT</code>) e allineamento <code>safe_limit = 3936</code></li>
+          <li>✓ Step 3.3b — Riorganizzazione repo (<code>src/</code>, <code>configs/</code>, <code>scripts/</code>, <code>tests/</code>), <code>Makefile</code>, <code>setup_env.sh</code>, <code>test_api.sh</code> e setup AI-Agent (<code>AGENTS.md</code> + <code>.agents/</code>)</li>
           <li>○ Step 3.3c — Test cavo USB scollegato/schermo spento, VS Code (Continue/Cline/Cursor) e verifica <code>stop_server.sh</code></li>
         </ul>
         <span class="status pending-label">IN CORSO</span>
@@ -595,10 +659,10 @@ Context Length:
       <span class="timeline-marker">04</span>
       <div>
         <small>MODULE 04 · NEXT</small>
-        <h3>Estensioni IDE &amp; Ottimizzazioni</h3>
-        <p>Miglioramenti opzionali post-stabilità.</p>
+        <h3>Tool Calling Agenti &amp; Ottimizzazioni</h3>
+        <p>Supporto nativo per agenti IDE e ottimizzazione TTFT.</p>
         <ul>
-          <li>○ Parsing strutturato <code>&lt;tool_call&gt;</code> in risposta OpenAI nativa per Cline/agenti</li>
+          <li>○ Gestione <code>tools</code> / <code>tool_choice</code> in request Qwen3 + parsing <code>&lt;tool_call&gt;</code> in <code>message.tool_calls</code> (sync) e <code>delta.tool_calls</code> (SSE)</li>
           <li>○ Valutazione riuso prefisso KV tramite <code>GENIE_DIALOG_SENTENCE_REWIND</code></li>
         </ul>
         <span class="status pending-label">PIANIFICATO</span>
@@ -628,7 +692,7 @@ Context Length:
   </div>
   <p>Technical documentation · Snapdragon 8 Gen 3 · Hexagon V75</p>
   <small>
-    Documentazione allineata a plane.md · QAIRT 2.50.0.260828 · Genie C API 1.20.0 · NDK r30.
+    Documentazione allineata a plane.md e checkpoint_v2.0.md · QAIRT 2.50.0.260828 · Genie C API 1.20.0 · NDK r30.
   </small>
   <small class="copyright">STATIC DOCUMENTATION · GITHUB PAGES</small>
 </footer>
