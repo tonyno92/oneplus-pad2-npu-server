@@ -5,7 +5,7 @@
 # Scarica / verifica / estrae i componenti esclusi da Git:
 #   1. Android NDK r30 LTS (ufficiale Google + verifica SHA1)
 #   2. Qualcomm QAIRT SDK 2.50.0.260828 (da zip locale o download)
-#   3. 4 Context Binaries (.bin) del modello (da Release / URL)
+#   3. 4 Context Binaries (.bin) del modello (Release / URL / Qualcomm AI Hub)
 #   4. Dipendenze header-only third_party & check ADB
 #
 # Uso:
@@ -28,6 +28,10 @@ QAIRT_COMMUNITY_URL="https://softwarecenter.qualcomm.com/api/download/software/s
 
 GITHUB_REPO="tonyno92/oneplus-pad2-npu-server"
 
+AIHUB_MODEL_MODULE="qai_hub_models.models.qwen3_4b_instruct_2507.export"
+AIHUB_DEFAULT_DEVICE="Snapdragon 8 Gen 3 QRD"
+HF_TOKENIZER_URL="https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/resolve/main/tokenizer.json"
+
 # ----------------------------------------------------------
 # OPZIONI CLI
 # ----------------------------------------------------------
@@ -40,6 +44,10 @@ NDK_ZIP_PATH=""
 QAIRT_ZIP_PATH=""
 MODEL_BASE_URL=""
 RELEASE_TAG=""
+FROM_AIHUB=0
+AIHUB_DEVICE="$AIHUB_DEFAULT_DEVICE"
+AIHUB_TOKEN="${QAI_HUB_API_TOKEN:-}"
+AIHUB_ZIP_URL=""
 PUSH_RUNTIME=0
 RUN_CHECK=1
 
@@ -54,6 +62,10 @@ Opzioni:
   --download-qairt         Tenta il download diretto di QAIRT Community ${QAIRT_VERSION}
   --release-tag <tag>      Scarica i 4 .bin dalle GitHub Releases di $GITHUB_REPO (es. v1.0.0)
   --model-url <base_url>   Scarica i 4 .bin da un URL base custom (es. https://.../download)
+  --from-aihub             Genera/scarica i 4 .bin da Qualcomm AI Hub (usa link_and_download.py o qai_hub_models)
+  --aihub-device <nome>    Device target per Qualcomm AI Hub (default: "$AIHUB_DEFAULT_DEVICE")
+  --aihub-token <token>    API token per Qualcomm AI Hub (opzionale se già configurato)
+  --aihub-zip-url <url>    Scarica ed estrae i .bin da uno zip pre-esportato di Qualcomm AI Hub
   --push-runtime           Copia su tablet (via ADB) le librerie QNN/Genie .so da QAIRT
   --force                  Reinstalla/sovrascrive anche se già presente
   --keep-zips              Non elimina gli archivi scaricati in .setup_tmp/
@@ -71,6 +83,10 @@ while [[ $# -gt 0 ]]; do
         --download-qairt) DOWNLOAD_QAIRT=1 ;;
         --release-tag)    RELEASE_TAG="${2:-}"; shift ;;
         --model-url)      MODEL_BASE_URL="${2:-}"; shift ;;
+        --from-aihub)     FROM_AIHUB=1 ;;
+        --aihub-device)   AIHUB_DEVICE="${2:-}"; shift ;;
+        --aihub-token)    AIHUB_TOKEN="${2:-}"; shift ;;
+        --aihub-zip-url)  AIHUB_ZIP_URL="${2:-}"; shift ;;
         --push-runtime)   PUSH_RUNTIME=1 ;;
         --force)          FORCE=1 ;;
         --keep-zips)      KEEP_ZIPS=1 ;;
@@ -139,6 +155,82 @@ extract_qairt_zip() {
         mkdir -p "$QAIRT_SDK"
         unzip -q -o "$zip_file" -d "$QAIRT_SDK"
     fi
+}
+
+collect_aihub_artifacts() {
+    local search_dir="$1"
+    local found_bin=""
+    local i
+
+    for i in 1 2 3 4; do
+        local target_bin="$BUNDLE_DIR/qwen3_4b_instruct_2507_part${i}_of_4.bin"
+        if [[ -s "$target_bin" && "$FORCE" -eq 0 ]]; then
+            continue
+        fi
+        found_bin=$(find "$search_dir" -type f \( -name "*part${i}_of_4*.bin" -o -name "*part_${i}_of_4*.bin" \) | head -n 1 || true)
+        if [[ -n "$found_bin" && -s "$found_bin" ]]; then
+            mv -f "$found_bin" "$target_bin"
+            ok "Installato shard $i/4 -> $target_bin ($(du -h "$target_bin" | awk '{print $1}'))"
+        fi
+    done
+
+    if [[ ! -s "$BUNDLE_DIR/tokenizer.json" || "$FORCE" -eq 1 ]]; then
+        local found_tok
+        found_tok=$(find "$search_dir" -type f -name "tokenizer.json" | head -n 1 || true)
+        if [[ -n "$found_tok" && -s "$found_tok" ]]; then
+            mv -f "$found_tok" "$BUNDLE_DIR/tokenizer.json"
+            ok "Installato tokenizer.json da bundle AI Hub."
+        fi
+    fi
+}
+
+configure_aihub_cli() {
+    if ! python3 -c "import qai_hub" >/dev/null 2>&1; then
+        abort "Pacchetto Python 'qai-hub' non trovato. Installa con: pip install qai-hub \"qai-hub-models[qwen3-4b-instruct-2507]\""
+    fi
+
+    if [[ -n "$AIHUB_TOKEN" ]]; then
+        info "Configurazione token API Qualcomm AI Hub..."
+        if command -v qai-hub >/dev/null 2>&1; then
+            qai-hub configure --api_token "$AIHUB_TOKEN" >/dev/null
+        else
+            python3 -m qai_hub.cli configure --api_token "$AIHUB_TOKEN" >/dev/null
+        fi
+        ok "Token Qualcomm AI Hub configurato."
+    elif [[ ! -s "$HOME/.qai_hub/client.ini" ]]; then
+        abort "Token Qualcomm AI Hub non configurato (~/.qai_hub/client.ini mancante). Passa --aihub-token <TOKEN> oppure esegui: qai-hub configure --api_token <TOKEN>"
+    fi
+}
+
+download_from_aihub() {
+    local aihub_script="$WS/scripts/model/link_and_download.py"
+
+    if [[ -f "$aihub_script" ]]; then
+        configure_aihub_cli
+        info "Esecuzione script AI Hub locale: $aihub_script"
+        python3 "$aihub_script"
+        return 0
+    fi
+
+    configure_aihub_cli
+    if ! python3 -c "import qai_hub_models" >/dev/null 2>&1; then
+        abort "Modulo 'qai_hub_models' non trovato. Installa con: pip install \"qai-hub-models[qwen3-4b-instruct-2507]\""
+    fi
+
+    local aihub_out="$SETUP_TMP/aihub_export"
+    rm -rf "$aihub_out"
+    mkdir -p "$aihub_out"
+
+    info "Avvio export/compilazione su Qualcomm AI Hub (device: '$AIHUB_DEVICE', runtime: genie)..."
+    info "Nota: l'operazione può richiedere diversi minuti in base alla coda su AI Hub Workbench."
+    python3 -m "$AIHUB_MODEL_MODULE" \
+        --device "$AIHUB_DEVICE" \
+        --target-runtime genie \
+        --skip-inferencing \
+        --skip-profiling \
+        --output-dir "$aihub_out"
+
+    collect_aihub_artifacts "$aihub_out"
 }
 
 # ----------------------------------------------------------
@@ -304,40 +396,75 @@ CURRENT_STEP="verifica bundle modello"
 section "5. CONTEXT BINARIES QWEN3-4B (W4A16)"
 
 mkdir -p "$BUNDLE_DIR"
-MISSING_BINS=0
+
+NEED_DOWNLOAD=0
 for i in 1 2 3 4; do
     BIN_FILE="qwen3_4b_instruct_2507_part${i}_of_4.bin"
-    if [[ -s "$BUNDLE_DIR/$BIN_FILE" && "$FORCE" -eq 0 ]]; then
-        ok "Shard $i/4 presente ($(du -h "$BUNDLE_DIR/$BIN_FILE" | awk '{print $1}'))"
-    else
-        MISSING_BINS=1
-        if [[ -n "$MODEL_BASE_URL" ]]; then
-            info "Download $BIN_FILE da $MODEL_BASE_URL..."
-            download_file "${MODEL_BASE_URL%/}/${BIN_FILE}" "$BUNDLE_DIR/$BIN_FILE"
-            ok "Scaricato $BIN_FILE ($(du -h "$BUNDLE_DIR/$BIN_FILE" | awk '{print $1}'))"
-            MISSING_BINS=0
-        else
-            warn "Mancante: $BUNDLE_DIR/$BIN_FILE"
-        fi
+    if [[ ! -s "$BUNDLE_DIR/$BIN_FILE" || "$FORCE" -eq 1 ]]; then
+        NEED_DOWNLOAD=1
+        break
     fi
 done
 
-if [[ ! -s "$BUNDLE_DIR/tokenizer.json" ]]; then
-    if [[ -n "$MODEL_BASE_URL" ]]; then
-        info "Tentativo download tokenizer.json da $MODEL_BASE_URL..."
-        download_file "${MODEL_BASE_URL%/}/tokenizer.json" "$BUNDLE_DIR/tokenizer.json" || warn "tokenizer.json non scaricato."
-    else
-        warn "Mancante: $BUNDLE_DIR/tokenizer.json"
+if [[ "$NEED_DOWNLOAD" -eq 1 ]]; then
+    if [[ -n "$AIHUB_ZIP_URL" ]]; then
+        AIHUB_ZIP_FILE="$SETUP_TMP/aihub_model_bundle.zip"
+        AIHUB_UNZIP_DIR="$SETUP_TMP/aihub_unzip"
+        info "Download archivio Qualcomm AI Hub da: $AIHUB_ZIP_URL"
+        download_file "$AIHUB_ZIP_URL" "$AIHUB_ZIP_FILE"
+        rm -rf "$AIHUB_UNZIP_DIR"
+        mkdir -p "$AIHUB_UNZIP_DIR"
+        info "Estrazione archivio Qualcomm AI Hub..."
+        unzip -q -o "$AIHUB_ZIP_FILE" -d "$AIHUB_UNZIP_DIR"
+        collect_aihub_artifacts "$AIHUB_UNZIP_DIR"
+    elif [[ -n "$MODEL_BASE_URL" ]]; then
+        for i in 1 2 3 4; do
+            BIN_FILE="qwen3_4b_instruct_2507_part${i}_of_4.bin"
+            if [[ ! -s "$BUNDLE_DIR/$BIN_FILE" || "$FORCE" -eq 1 ]]; then
+                info "Download $BIN_FILE da $MODEL_BASE_URL..."
+                download_file "${MODEL_BASE_URL%/}/${BIN_FILE}" "$BUNDLE_DIR/$BIN_FILE"
+                ok "Scaricato $BIN_FILE ($(du -h "$BUNDLE_DIR/$BIN_FILE" | awk '{print $1}'))"
+            fi
+        done
+    elif [[ "$FROM_AIHUB" -eq 1 ]]; then
+        download_from_aihub
     fi
-else
-    ok "tokenizer.json presente ($(du -h "$BUNDLE_DIR/tokenizer.json" | awk '{print $1}'))"
 fi
 
-if [[ "$MISSING_BINS" -eq 1 && -z "$MODEL_BASE_URL" ]]; then
+MISSING_BINS=0
+for i in 1 2 3 4; do
+    BIN_FILE="qwen3_4b_instruct_2507_part${i}_of_4.bin"
+    if [[ -s "$BUNDLE_DIR/$BIN_FILE" ]]; then
+        ok "Shard $i/4 presente ($(du -h "$BUNDLE_DIR/$BIN_FILE" | awk '{print $1}'))"
+    else
+        MISSING_BINS=1
+        warn "Mancante: $BUNDLE_DIR/$BIN_FILE"
+    fi
+done
+
+if [[ ! -s "$BUNDLE_DIR/tokenizer.json" || "$FORCE" -eq 1 ]]; then
+    if [[ -n "$MODEL_BASE_URL" ]]; then
+        info "Tentativo download tokenizer.json da $MODEL_BASE_URL..."
+        download_file "${MODEL_BASE_URL%/}/tokenizer.json" "$BUNDLE_DIR/tokenizer.json" || warn "tokenizer.json non trovato su $MODEL_BASE_URL."
+    fi
+    if [[ ! -s "$BUNDLE_DIR/tokenizer.json" && ( "$FROM_AIHUB" -eq 1 || -n "$AIHUB_ZIP_URL" || -n "$MODEL_BASE_URL" ) ]]; then
+        info "Download tokenizer.json ufficiale da Hugging Face (Qwen/Qwen3-4B-Instruct-2507)..."
+        download_file "$HF_TOKENIZER_URL" "$BUNDLE_DIR/tokenizer.json" || warn "Download tokenizer.json da Hugging Face fallito."
+    fi
+fi
+
+if [[ -s "$BUNDLE_DIR/tokenizer.json" ]]; then
+    ok "tokenizer.json presente ($(du -h "$BUNDLE_DIR/tokenizer.json" | awk '{print $1}'))"
+else
+    warn "Mancante: $BUNDLE_DIR/tokenizer.json"
+fi
+
+if [[ "$MISSING_BINS" -eq 1 && -z "$MODEL_BASE_URL" && "$FROM_AIHUB" -eq 0 && -z "$AIHUB_ZIP_URL" ]]; then
     echo "  Per scaricare gli shard .bin:"
-    echo "    - Da GitHub Release : $0 --release-tag <TAG>"
-    echo "    - Da URL custom     : $0 --model-url <BASE_URL>"
-    echo "    - Da Qualcomm AI Hub: python3 $WS/scripts/model/link_and_download.py"
+    echo "    - Da Qualcomm AI Hub (export/link): $0 --from-aihub [--aihub-token <TOKEN>]"
+    echo "    - Da Qualcomm AI Hub (zip diretto): $0 --aihub-zip-url <URL_ZIP>"
+    echo "    - Da GitHub Release               : $0 --release-tag <TAG>"
+    echo "    - Da URL custom                   : $0 --model-url <BASE_URL>"
 fi
 
 # ----------------------------------------------------------
