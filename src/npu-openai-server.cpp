@@ -37,6 +37,43 @@ httplib::Server* g_server = nullptr;
 std::mutex g_log_mutex;
 std::atomic<uint64_t> g_tool_call_seq{0};
 
+bool is_npu_debug_enabled() {
+    static const bool enabled = []() {
+        const char* val = std::getenv("NPU_DEBUG");
+        if (!val || !val[0]) return false;
+        return std::strcmp(val, "1") == 0 ||
+               std::strcmp(val, "true") == 0 ||
+               std::strcmp(val, "TRUE") == 0 ||
+               std::strcmp(val, "yes") == 0;
+    }();
+    return enabled;
+}
+
+std::string compact_preview_for_log(const std::string& s, size_t max_chars) {
+    std::string out;
+    out.reserve(std::min(s.size(), max_chars + 32));
+    auto append_escaped = [&out](const std::string& src, size_t from, size_t len) {
+        for (size_t i = from; i < from + len && i < src.size(); ++i) {
+            char c = src[i];
+            if (c == '\n') out += "\\n";
+            else if (c == '\r') out += "\\r";
+            else if (c == '\t') out += "\\t";
+            else out += c;
+        }
+    };
+
+    if (s.size() <= max_chars) {
+        append_escaped(s, 0, s.size());
+        return out;
+    }
+    size_t head = max_chars / 2;
+    size_t tail = max_chars - head;
+    append_escaped(s, 0, head);
+    out += " ...[+" + std::to_string(s.size() - max_chars) + "B]... ";
+    append_escaped(s, s.size() - tail, tail);
+    return out;
+}
+
 void signal_handler(int sig) {
     std::cerr << "\n[Server] Segnale ricevuto (" << sig << "), arresto in corso..." << std::endl;
     if (g_server) {
@@ -286,7 +323,10 @@ std::string build_qwen3_tools_block(const json& tools_array,
         << "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n"
         << "<tool_call>\n"
         << "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
-        << "</tool_call>";
+        << "</tool_call>\n"
+        << "IMPORTANT: Never wrap tool calls in markdown code blocks (```json) and never invent pseudo-syntax like '__Tool call:'. "
+        << "Close every JSON object with matching braces and always emit </tool_call>. "
+        << "Do not repeat phrases or steps. After emitting </tool_call>, stop immediately and wait for the <tool_response>.";
 
     if (choice_mode == ToolChoiceMode::Required) {
         oss << "\n\nYou MUST call at least one of the provided tools using <tool_call>...</tool_call>. Do not reply with plain text only.";
@@ -372,11 +412,124 @@ std::string build_chatml_prompt_from_messages(const std::vector<json>& system_ms
     return oss.str();
 }
 
+bool is_declared_tool_name(const json& declared_tools, const std::string& name) {
+    if (!declared_tools.is_array() || name.empty()) return false;
+    for (const auto& t : declared_tools) {
+        if (!t.is_object()) continue;
+        if (t.contains("function") && t["function"].is_object() &&
+            t["function"].contains("name") && t["function"]["name"].is_string() &&
+            t["function"]["name"].get<std::string>() == name) {
+            return true;
+        }
+        if (t.contains("name") && t["name"].is_string() &&
+            t["name"].get<std::string>() == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct JsonBraceState {
+    int depth = 0;
+    bool in_string = false;
+    bool escape = false;
+    bool valid_nesting = true;
+};
+
+JsonBraceState analyze_json_brace_state(const std::string& s, size_t start = 0) {
+    JsonBraceState st;
+    for (size_t i = start; i < s.size(); ++i) {
+        char c = s[i];
+        if (st.in_string) {
+            if (st.escape) {
+                st.escape = false;
+            } else if (c == '\\') {
+                st.escape = true;
+            } else if (c == '"') {
+                st.in_string = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            st.in_string = true;
+        } else if (c == '{') {
+            ++st.depth;
+        } else if (c == '}') {
+            --st.depth;
+            if (st.depth < 0) {
+                st.valid_nesting = false;
+                break;
+            }
+        }
+    }
+    return st;
+}
+
+size_t find_balanced_json_object_end(const std::string& s, size_t start) {
+    if (start >= s.size() || s[start] != '{') return std::string::npos;
+    int depth = 0;
+    bool in_string = false;
+    bool escape = false;
+    for (size_t i = start; i < s.size(); ++i) {
+        char c = s[i];
+        if (in_string) {
+            if (escape) {
+                escape = false;
+            } else if (c == '\\') {
+                escape = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+        } else if (c == '{') {
+            ++depth;
+        } else if (c == '}') {
+            --depth;
+            if (depth == 0) {
+                return i + 1;
+            }
+        }
+    }
+    return std::string::npos;
+}
+
+// Ritorna: 1 = inizia {"name":..., 0 = non è JSON tool call, -1 = prefisso incompleto
+int match_bare_tool_json_start(const std::string& s, size_t pos, bool final_flush) {
+    if (pos >= s.size() || s[pos] != '{') return 0;
+    size_t i = pos + 1;
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i == s.size()) return final_flush ? 0 : -1;
+
+    const std::string key = "\"name\"";
+    size_t avail = s.size() - i;
+    if (avail < key.size()) {
+        if (!final_flush && key.compare(0, avail, s, i, avail) == 0) return -1;
+        return 0;
+    }
+    if (s.compare(i, key.size(), key) != 0) return 0;
+    i += key.size();
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i == s.size()) return final_flush ? 0 : -1;
+    return (s[i] == ':') ? 1 : 0;
+}
+
 bool try_parse_tool_call_json(const std::string& raw, size_t index, ParsedToolCall& out) {
     std::string trimmed = trim_ascii_ws(raw);
     if (trimmed.empty()) return false;
 
     json j = json::parse(trimmed, nullptr, false);
+    if ((j.is_discarded() || !j.is_object()) && trimmed.front() == '{') {
+        // Ripara 1-2 '}' finali omesse (es. {"name":..., "arguments":{...} prima di </tool_call> o <tool_call>)
+        JsonBraceState bst = analyze_json_brace_state(trimmed);
+        if (bst.valid_nesting && !bst.in_string && !bst.escape &&
+            bst.depth >= 1 && bst.depth <= 2) {
+            std::string repaired = trimmed + std::string(static_cast<size_t>(bst.depth), '}');
+            j = json::parse(repaired, nullptr, false);
+        }
+    }
     if (j.is_discarded() || !j.is_object()) return false;
 
     const json* obj = &j;
@@ -422,23 +575,36 @@ bool try_parse_tool_call_json(const std::string& raw, size_t index, ParsedToolCa
 }
 
 void extract_tool_calls_from_text(const std::string& text,
+                                  const json& declared_tools,
+                                  bool allow_fallback,
                                   std::vector<ParsedToolCall>& out_calls,
-                                  std::string& out_clean_content) {
+                                  std::string& out_clean_content,
+                                  size_t& out_suppressed_post_chars) {
     out_calls.clear();
     out_clean_content.clear();
+    out_suppressed_post_chars = 0;
 
     const std::string open_tag = "<tool_call>";
     const std::string close_tag = "</tool_call>";
+
+    auto append_text_segment = [&](const std::string& seg) {
+        if (seg.empty()) return;
+        if (out_calls.empty()) {
+            out_clean_content += seg;
+        } else {
+            out_suppressed_post_chars += seg.size();
+        }
+    };
 
     size_t pos = 0;
     while (pos < text.size()) {
         size_t open_pos = text.find(open_tag, pos);
         if (open_pos == std::string::npos) {
-            out_clean_content.append(text, pos, text.size() - pos);
+            append_text_segment(text.substr(pos));
             break;
         }
 
-        out_clean_content.append(text, pos, open_pos - pos);
+        append_text_segment(text.substr(pos, open_pos - pos));
         size_t content_start = open_pos + open_tag.size();
         size_t search_from = content_start;
         bool handled = false;
@@ -454,7 +620,7 @@ void extract_tool_calls_from_text(const std::string& text,
                 if (try_parse_tool_call_json(inner, out_calls.size(), tc)) {
                     out_calls.push_back(std::move(tc));
                 } else {
-                    out_clean_content.append(text, open_pos, (close_pos + close_tag.size()) - open_pos);
+                    append_text_segment(text.substr(open_pos, (close_pos + close_tag.size()) - open_pos));
                 }
                 pos = close_pos + close_tag.size();
                 handled = true;
@@ -463,6 +629,13 @@ void extract_tool_calls_from_text(const std::string& text,
 
             if (next_open_pos != std::string::npos) {
                 std::string inner = text.substr(content_start, next_open_pos - content_start);
+                if (is_all_ascii_ws(inner)) {
+                    open_pos = next_open_pos;
+                    content_start = next_open_pos + open_tag.size();
+                    search_from = content_start;
+                    continue;
+                }
+
                 ParsedToolCall tc;
                 if (try_parse_tool_call_json(inner, out_calls.size(), tc)) {
                     out_calls.push_back(std::move(tc));
@@ -470,6 +643,20 @@ void extract_tool_calls_from_text(const std::string& text,
                     handled = true;
                     break;
                 }
+
+                std::string trimmed_inner = trim_ascii_ws(inner);
+                bool inside_str = false;
+                if (!trimmed_inner.empty() && trimmed_inner.front() == '{') {
+                    inside_str = analyze_json_brace_state(trimmed_inner).in_string;
+                }
+                if (!inside_str) {
+                    append_text_segment(text.substr(open_pos, next_open_pos - open_pos));
+                    open_pos = next_open_pos;
+                    content_start = next_open_pos + open_tag.size();
+                    search_from = content_start;
+                    continue;
+                }
+
                 search_from = next_open_pos + open_tag.size();
                 continue;
             }
@@ -479,7 +666,7 @@ void extract_tool_calls_from_text(const std::string& text,
             if (try_parse_tool_call_json(inner, out_calls.size(), tc)) {
                 out_calls.push_back(std::move(tc));
             } else {
-                out_clean_content.append(text, open_pos, text.size() - open_pos);
+                append_text_segment(text.substr(open_pos));
             }
             pos = text.size();
             handled = true;
@@ -487,8 +674,106 @@ void extract_tool_calls_from_text(const std::string& text,
         }
 
         if (!handled) {
-            out_clean_content.append(text, open_pos, text.size() - open_pos);
+            append_text_segment(text.substr(open_pos));
             break;
+        }
+    }
+
+    // Fallback controllato: se non ci sono <tool_call> validi, cerca ```json {...}``` o bare {"name":...}
+    // validati rigorosamente contro declared_tools.
+    if (out_calls.empty() && allow_fallback && declared_tools.is_array() && !declared_tools.empty()) {
+        out_clean_content.clear();
+        out_suppressed_post_chars = 0;
+        pos = 0;
+
+        while (pos < text.size()) {
+            size_t fence_pos = text.find("```", pos);
+            size_t bare_pos = std::string::npos;
+            for (size_t scan = pos; scan < text.size(); ++scan) {
+                if (fence_pos != std::string::npos && scan >= fence_pos) break;
+                if (text[scan] == '{' && match_bare_tool_json_start(text, scan, true) == 1) {
+                    bare_pos = scan;
+                    break;
+                }
+            }
+
+            if (fence_pos == std::string::npos && bare_pos == std::string::npos) {
+                append_text_segment(text.substr(pos));
+                break;
+            }
+
+            if (fence_pos != std::string::npos && (bare_pos == std::string::npos || fence_pos < bare_pos)) {
+                size_t nl_pos = text.find('\n', fence_pos + 3);
+                if (nl_pos == std::string::npos) {
+                    append_text_segment(text.substr(pos));
+                    break;
+                }
+
+                std::string lang = trim_ascii_ws(text.substr(fence_pos + 3, nl_pos - (fence_pos + 3)));
+                if (lang.empty() || lang == "json" || lang == "JSON") {
+                    size_t inner_start = nl_pos + 1;
+                    size_t ws = inner_start;
+                    while (ws < text.size() && std::isspace(static_cast<unsigned char>(text[ws]))) ++ws;
+
+                    if (ws < text.size() && text[ws] == '{') {
+                        size_t json_end = find_balanced_json_object_end(text, ws);
+                        if (json_end != std::string::npos) {
+                            std::string inner = text.substr(ws, json_end - ws);
+                            ParsedToolCall tc;
+                            if (try_parse_tool_call_json(inner, out_calls.size(), tc) &&
+                                is_declared_tool_name(declared_tools, tc.name)) {
+                                append_text_segment(text.substr(pos, fence_pos - pos));
+                                out_calls.push_back(std::move(tc));
+
+                                size_t after = json_end;
+                                while (after < text.size() && std::isspace(static_cast<unsigned char>(text[after]))) ++after;
+                                if (after + 3 <= text.size() && text.compare(after, 3, "```") == 0) {
+                                    pos = after + 3;
+                                } else {
+                                    pos = json_end;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    size_t close_fence = text.find("```", nl_pos + 1);
+                    if (close_fence != std::string::npos) {
+                        std::string inner = text.substr(nl_pos + 1, close_fence - (nl_pos + 1));
+                        ParsedToolCall tc;
+                        if (try_parse_tool_call_json(inner, out_calls.size(), tc) &&
+                            is_declared_tool_name(declared_tools, tc.name)) {
+                            append_text_segment(text.substr(pos, fence_pos - pos));
+                            out_calls.push_back(std::move(tc));
+                            pos = close_fence + 3;
+                            continue;
+                        }
+                        append_text_segment(text.substr(pos, (close_fence + 3) - pos));
+                        pos = close_fence + 3;
+                        continue;
+                    }
+                }
+
+                append_text_segment(text.substr(pos, (nl_pos + 1) - pos));
+                pos = nl_pos + 1;
+                continue;
+            }
+
+            // Caso bare_pos
+            size_t json_end = find_balanced_json_object_end(text, bare_pos);
+            if (json_end != std::string::npos) {
+                std::string inner = text.substr(bare_pos, json_end - bare_pos);
+                ParsedToolCall tc;
+                if (try_parse_tool_call_json(inner, out_calls.size(), tc) &&
+                    is_declared_tool_name(declared_tools, tc.name)) {
+                    append_text_segment(text.substr(pos, bare_pos - pos));
+                    out_calls.push_back(std::move(tc));
+                    pos = json_end;
+                    continue;
+                }
+            }
+            append_text_segment(text.substr(pos, (bare_pos + 1) - pos));
+            pos = bare_pos + 1;
         }
     }
 
@@ -511,10 +796,17 @@ void strip_stop_sequences(std::string& text, const std::vector<std::string>& sto
     }
 }
 
-void apply_sampler(GenieContext& ctx, double temp, double top_p, int32_t top_k, int32_t seed) {
+void apply_sampler(GenieContext& ctx,
+                   double temp,
+                   double top_p,
+                   int32_t top_k,
+                   int32_t seed,
+                   double presence_pen = 0.15,
+                   double freq_pen = 0.0) {
     if (!ctx.sampler) return;
 
-    if (temp <= 0.001) {
+    bool greedy_mode = (temp <= 0.001);
+    if (greedy_mode) {
         temp = 0.01;
         top_k = 1;
         top_p = 1.0;
@@ -525,28 +817,41 @@ void apply_sampler(GenieContext& ctx, double temp, double top_p, int32_t top_k, 
         if (top_k < 0) top_k = 40;
     }
 
-    json sampler_cfg = {
-        {"sampler", {
+    json sampler_obj = {
+        {"version", 1},
+        {"seed", seed},
+        {"temp", temp},
+        {"top-k", top_k},
+        {"top-p", top_p}
+    };
+    if (!greedy_mode) {
+        sampler_obj["token-penalty"] = {
             {"version", 1},
-            {"seed", seed},
-            {"temp", temp},
-            {"top-k", top_k},
-            {"top-p", top_p}
-        }}
+            {"penalize-last-n", 64},
+            {"repetition-penalty", 1.12},
+            {"presence-penalty", presence_pen},
+            {"frequency-penalty", freq_pen}
+        };
+    }
+
+    auto try_apply = [&](const json& cfg) -> bool {
+        GenieSamplerConfig_Handle_t sc_handle = nullptr;
+        Genie_Status_t st = GenieSamplerConfig_createFromJson(cfg.dump().c_str(), &sc_handle);
+        if (st != GENIE_STATUS_SUCCESS || !sc_handle) return false;
+        st = GenieSampler_applyConfig(ctx.sampler, sc_handle);
+        GenieSamplerConfig_free(sc_handle);
+        return st == GENIE_STATUS_SUCCESS;
     };
 
-    GenieSamplerConfig_Handle_t sc_handle = nullptr;
-    Genie_Status_t st = GenieSamplerConfig_createFromJson(sampler_cfg.dump().c_str(), &sc_handle);
-    if (st != GENIE_STATUS_SUCCESS || !sc_handle) {
-        std::cerr << "[Sampler] Warning: GenieSamplerConfig_createFromJson fallito (status=" << st << ")" << std::endl;
-        return;
+    if (!try_apply(json{{"sampler", sampler_obj}})) {
+        if (sampler_obj.contains("token-penalty")) {
+            sampler_obj.erase("token-penalty");
+            std::cerr << "[Sampler] Note: token-penalty non accettato, fallback su sampler base." << std::endl;
+            if (!try_apply(json{{"sampler", sampler_obj}})) {
+                std::cerr << "[Sampler] Warning: GenieSampler_applyConfig fallito anche in fallback." << std::endl;
+            }
+        }
     }
-
-    st = GenieSampler_applyConfig(ctx.sampler, sc_handle);
-    if (st != GENIE_STATUS_SUCCESS) {
-        std::cerr << "[Sampler] Warning: GenieSampler_applyConfig fallito (status=" << st << ")" << std::endl;
-    }
-    GenieSamplerConfig_free(sc_handle);
 }
 
 void apply_stop_sequences(GenieContext& ctx, const std::vector<std::string>& stops) {
@@ -617,6 +922,41 @@ size_t matching_stop_prefix_len(const std::string& buf, const std::vector<std::s
     return max_keep;
 }
 
+enum class ToolCaptureMode {
+    None,
+    XmlTag,
+    MarkdownFence,
+    BareJson
+};
+
+size_t detect_verbatim_repetition_tail(const std::string& s) {
+    const size_t n = s.size();
+    // 1) Blocco >= 180 byte ripetuto 2 volte consecutive in coda (loop multi-paragrafo/tool)
+    if (n >= 360) {
+        size_t max_len = std::min<size_t>(n / 2, 1200);
+        for (size_t len = 180; len <= max_len; ++len) {
+            if (s[n - 1] == s[n - 1 - len] &&
+                s.compare(n - len, len, s, n - 2 * len, len) == 0 &&
+                !is_all_ascii_ws(s.substr(n - len, len))) {
+                return len;
+            }
+        }
+    }
+    // 2) Frase >= 64 byte ripetuta 3 volte consecutive in coda
+    if (n >= 192) {
+        size_t max_len = std::min<size_t>(n / 3, 256);
+        for (size_t len = 64; len <= max_len; ++len) {
+            if (s[n - 1] == s[n - 1 - len] &&
+                s.compare(n - len, len, s, n - 2 * len, len) == 0 &&
+                s.compare(n - len, len, s, n - 3 * len, len) == 0 &&
+                !is_all_ascii_ws(s.substr(n - len, len))) {
+                return len * 2;
+            }
+        }
+    }
+    return 0;
+}
+
 struct QueryStreamState {
     httplib::DataSink* sink = nullptr;
     std::string full_text;
@@ -630,12 +970,17 @@ struct QueryStreamState {
     int64_t created_ts = 0;
 
     bool tools_enabled = false;
+    json declared_tools = json::array();
     bool in_tool_call = false;
+    ToolCaptureMode capture_mode = ToolCaptureMode::None;
     bool saw_tool_call = false;
     bool hold_ws = true;
     uint32_t tool_call_index = 0;
     std::string tool_buffer;
+    std::string fence_open_header;
     std::string inter_tool_ws;
+    std::vector<std::string> emitted_tool_names;
+    size_t suppressed_post_tool_chars = 0;
 
     uint32_t max_tokens = 4096;
     std::atomic<uint32_t> chunk_count{0};
@@ -749,6 +1094,12 @@ bool flush_sse_text_segment(QueryStreamState& state, const std::string& seg) {
     if (!state.tools_enabled) {
         return emit_sse_delta_text(state, seg);
     }
+    // Se almeno un tool call valido è già stato emesso, sopprime eventuale prosa spuria successiva
+    // (es. allucinazione del turno successivo) senza interrompere eventuali altri tool call paralleli.
+    if (state.saw_tool_call) {
+        state.suppressed_post_tool_chars += seg.size();
+        return true;
+    }
     if (state.hold_ws && is_all_ascii_ws(seg)) {
         state.inter_tool_ws += seg;
         return true;
@@ -761,6 +1112,15 @@ bool flush_sse_text_segment(QueryStreamState& state, const std::string& seg) {
     combined += seg;
     state.hold_ws = false;
     return emit_sse_delta_text(state, combined);
+}
+
+bool record_and_emit_tool_call(QueryStreamState& state, const ParsedToolCall& tc) {
+    state.inter_tool_ws.clear();
+    state.saw_tool_call = true;
+    state.hold_ws = true;
+    state.finish_reason = "tool_calls";
+    state.emitted_tool_names.push_back(tc.name);
+    return emit_sse_delta_tool_call(state, state.tool_call_index++, tc);
 }
 
 bool process_sse_buffer(QueryStreamState& state, bool final_flush) {
@@ -787,18 +1147,106 @@ bool process_sse_buffer(QueryStreamState& state, bool final_flush) {
 
     const std::string open_tag = "<tool_call>";
     const std::string close_tag = "</tool_call>";
+    constexpr size_t kMaxFallbackBufferBytes = 32768;
 
     while (!state.pending_sse.empty() || (final_flush && state.in_tool_call)) {
         if (!state.in_tool_call) {
-            size_t open_pos = state.pending_sse.find(open_tag);
-            if (open_pos != std::string::npos) {
-                if (open_pos > 0) {
-                    std::string before = state.pending_sse.substr(0, open_pos);
-                    if (!flush_sse_text_segment(state, before)) return false;
+            size_t xml_pos = state.pending_sse.find(open_tag);
+            size_t fence_pos = state.pending_sse.find("```");
+
+            size_t bare_pos = std::string::npos;
+            size_t incomplete_bare_pos = std::string::npos;
+            if (!state.declared_tools.empty()) {
+                size_t scan_limit = state.pending_sse.size();
+                if (xml_pos != std::string::npos && xml_pos < scan_limit) scan_limit = xml_pos;
+                if (fence_pos != std::string::npos && fence_pos < scan_limit) scan_limit = fence_pos;
+                for (size_t i = 0; i < scan_limit; ++i) {
+                    if (state.pending_sse[i] == '{') {
+                        int m = match_bare_tool_json_start(state.pending_sse, i, final_flush);
+                        if (m == 1) {
+                            bare_pos = i;
+                            break;
+                        } else if (m == -1) {
+                            incomplete_bare_pos = i;
+                            break;
+                        }
+                    }
                 }
-                state.pending_sse.erase(0, open_pos + open_tag.size());
+            }
+
+            size_t earliest = std::string::npos;
+            ToolCaptureMode next_mode = ToolCaptureMode::None;
+            if (xml_pos != std::string::npos) {
+                earliest = xml_pos;
+                next_mode = ToolCaptureMode::XmlTag;
+            }
+            if (fence_pos != std::string::npos && (earliest == std::string::npos || fence_pos < earliest)) {
+                earliest = fence_pos;
+                next_mode = ToolCaptureMode::MarkdownFence;
+            }
+            if (bare_pos != std::string::npos && (earliest == std::string::npos || bare_pos < earliest)) {
+                earliest = bare_pos;
+                next_mode = ToolCaptureMode::BareJson;
+            }
+
+            if (next_mode == ToolCaptureMode::XmlTag) {
+                if (earliest > 0) {
+                    if (!flush_sse_text_segment(state, state.pending_sse.substr(0, earliest))) return false;
+                }
+                state.pending_sse.erase(0, earliest + open_tag.size());
                 state.in_tool_call = true;
+                state.capture_mode = ToolCaptureMode::XmlTag;
                 state.tool_buffer.clear();
+                state.fence_open_header.clear();
+                continue;
+            }
+
+            if (next_mode == ToolCaptureMode::MarkdownFence) {
+                size_t nl_pos = state.pending_sse.find('\n', earliest + 3);
+                if (nl_pos == std::string::npos) {
+                    if (earliest > 0) {
+                        if (!flush_sse_text_segment(state, state.pending_sse.substr(0, earliest))) return false;
+                        state.pending_sse.erase(0, earliest);
+                    }
+                    if (final_flush) {
+                        std::string rest = std::move(state.pending_sse);
+                        state.pending_sse.clear();
+                        if (!flush_sse_text_segment(state, rest)) return false;
+                    }
+                    break;
+                }
+
+                std::string lang = trim_ascii_ws(
+                    state.pending_sse.substr(earliest + 3, nl_pos - (earliest + 3)));
+                if (!state.declared_tools.empty() &&
+                    (lang.empty() || lang == "json" || lang == "JSON")) {
+                    if (earliest > 0) {
+                        if (!flush_sse_text_segment(state, state.pending_sse.substr(0, earliest))) return false;
+                    }
+                    state.fence_open_header = state.pending_sse.substr(earliest, (nl_pos + 1) - earliest);
+                    state.pending_sse.erase(0, nl_pos + 1);
+                    state.in_tool_call = true;
+                    state.capture_mode = ToolCaptureMode::MarkdownFence;
+                    state.tool_buffer.clear();
+                    continue;
+                }
+
+                // Altri linguaggi (es. ```python, ```cpp): flush immediato senza attesa
+                std::string seg = state.pending_sse.substr(0, nl_pos + 1);
+                state.pending_sse.erase(0, nl_pos + 1);
+                if (!flush_sse_text_segment(state, seg)) return false;
+                continue;
+            }
+
+            if (next_mode == ToolCaptureMode::BareJson) {
+                if (earliest > 0) {
+                    if (!flush_sse_text_segment(state, state.pending_sse.substr(0, earliest))) return false;
+                }
+                state.pending_sse.erase(0, earliest);
+                state.in_tool_call = true;
+                state.capture_mode = ToolCaptureMode::BareJson;
+                state.tool_buffer.clear();
+                state.fence_open_header.clear();
                 continue;
             }
 
@@ -812,6 +1260,10 @@ bool process_sse_buffer(QueryStreamState& state, bool final_flush) {
             }
 
             size_t keep = matching_stop_prefix_len(state.pending_sse, state.sse_keep_patterns);
+            if (incomplete_bare_pos != std::string::npos) {
+                size_t bare_keep = state.pending_sse.size() - incomplete_bare_pos;
+                if (bare_keep > keep) keep = bare_keep;
+            }
             if (state.pending_sse.size() > keep) {
                 size_t send_len = state.pending_sse.size() - keep;
                 std::string to_send = state.pending_sse.substr(0, send_len);
@@ -832,92 +1284,222 @@ bool process_sse_buffer(QueryStreamState& state, bool final_flush) {
                 state.pending_sse.clear();
             }
 
-            size_t search_from = 0;
-            bool progressed = false;
+            if (state.capture_mode == ToolCaptureMode::XmlTag) {
+                size_t search_from = 0;
+                bool progressed = false;
 
-            while (search_from <= state.tool_buffer.size()) {
-                size_t close_pos = state.tool_buffer.find(close_tag, search_from);
-                size_t next_open_pos = state.tool_buffer.find(open_tag, search_from);
+                while (search_from <= state.tool_buffer.size()) {
+                    size_t close_pos = state.tool_buffer.find(close_tag, search_from);
+                    size_t next_open_pos = state.tool_buffer.find(open_tag, search_from);
 
-                if (close_pos != std::string::npos &&
-                    (next_open_pos == std::string::npos || close_pos < next_open_pos)) {
-                    std::string inner = state.tool_buffer.substr(0, close_pos);
-                    std::string tail = state.tool_buffer.substr(close_pos + close_tag.size());
+                    if (close_pos != std::string::npos &&
+                        (next_open_pos == std::string::npos || close_pos < next_open_pos)) {
+                        std::string inner = state.tool_buffer.substr(0, close_pos);
+                        std::string tail = state.tool_buffer.substr(close_pos + close_tag.size());
+                        state.tool_buffer.clear();
+                        state.in_tool_call = false;
+                        state.capture_mode = ToolCaptureMode::None;
+
+                        if (!tail.empty()) {
+                            state.pending_sse.insert(0, tail);
+                        }
+
+                        ParsedToolCall tc;
+                        if (try_parse_tool_call_json(inner, state.tool_call_index, tc)) {
+                            if (!record_and_emit_tool_call(state, tc)) return false;
+                        } else {
+                            std::string fallback = open_tag + inner + close_tag;
+                            if (!flush_sse_text_segment(state, fallback)) return false;
+                        }
+                        progressed = true;
+                        break;
+                    }
+
+                    if (next_open_pos != std::string::npos) {
+                        std::string inner = state.tool_buffer.substr(0, next_open_pos);
+                        if (is_all_ascii_ws(inner)) {
+                            // Tag <tool_call> duplicato consecutivo (es. <tool_call>\n<tool_call>)
+                            state.tool_buffer.erase(0, next_open_pos + open_tag.size());
+                            search_from = 0;
+                            continue;
+                        }
+
+                        ParsedToolCall tc;
+                        if (try_parse_tool_call_json(inner, state.tool_call_index, tc)) {
+                            std::string rest = state.tool_buffer.substr(next_open_pos);
+                            state.tool_buffer.clear();
+                            state.in_tool_call = false;
+                            state.capture_mode = ToolCaptureMode::None;
+                            state.pending_sse.insert(0, rest);
+
+                            if (!record_and_emit_tool_call(state, tc)) return false;
+                            progressed = true;
+                            break;
+                        }
+
+                        std::string trimmed_inner = trim_ascii_ws(inner);
+                        bool inside_str = false;
+                        if (!trimmed_inner.empty() && trimmed_inner.front() == '{') {
+                            inside_str = analyze_json_brace_state(trimmed_inner).in_string;
+                        }
+                        if (!inside_str) {
+                            // Blocco precedente malformato seguito da nuovo <tool_call> fuori da stringhe JSON
+                            if (!flush_sse_text_segment(state, open_tag + inner)) return false;
+                            state.tool_buffer.erase(0, next_open_pos + open_tag.size());
+                            search_from = 0;
+                            continue;
+                        }
+
+                        search_from = next_open_pos + open_tag.size();
+                        continue;
+                    }
+
+                    break;
+                }
+
+                if (progressed) continue;
+
+                if (final_flush) {
+                    ParsedToolCall tc;
+                    if (try_parse_tool_call_json(state.tool_buffer, state.tool_call_index, tc)) {
+                        state.tool_buffer.clear();
+                        state.in_tool_call = false;
+                        state.capture_mode = ToolCaptureMode::None;
+                        if (!record_and_emit_tool_call(state, tc)) return false;
+                    } else {
+                        std::string fallback = open_tag + state.tool_buffer;
+                        state.tool_buffer.clear();
+                        state.in_tool_call = false;
+                        state.capture_mode = ToolCaptureMode::None;
+                        if (!flush_sse_text_segment(state, fallback)) return false;
+                    }
+                    break;
+                }
+                break;
+            } else if (state.capture_mode == ToolCaptureMode::MarkdownFence) {
+                size_t ws = 0;
+                while (ws < state.tool_buffer.size() &&
+                       std::isspace(static_cast<unsigned char>(state.tool_buffer[ws]))) {
+                    ++ws;
+                }
+
+                if (ws < state.tool_buffer.size() && state.tool_buffer[ws] == '{') {
+                    size_t json_end = find_balanced_json_object_end(state.tool_buffer, ws);
+                    if (json_end != std::string::npos) {
+                        size_t after = json_end;
+                        while (after < state.tool_buffer.size() &&
+                               std::isspace(static_cast<unsigned char>(state.tool_buffer[after]))) {
+                            ++after;
+                        }
+                        // Attende brevemente la chiusura ``` se subito dopo } ci sono solo spazi/a-capo
+                        if (!final_flush && after == state.tool_buffer.size() &&
+                            (state.tool_buffer.size() - json_end) < 8) {
+                            break;
+                        }
+
+                        std::string inner = state.tool_buffer.substr(ws, json_end - ws);
+                        std::string tail;
+                        std::string consumed_raw;
+                        if (after + 3 <= state.tool_buffer.size() &&
+                            state.tool_buffer.compare(after, 3, "```") == 0) {
+                            consumed_raw = state.tool_buffer.substr(0, after + 3);
+                            tail = state.tool_buffer.substr(after + 3);
+                        } else if (!final_flush && after < state.tool_buffer.size() &&
+                                   state.tool_buffer.compare(after, std::min<size_t>(2, state.tool_buffer.size() - after), "``") == 0 &&
+                                   (state.tool_buffer.size() - after) < 3) {
+                            break;
+                        } else {
+                            consumed_raw = state.tool_buffer.substr(0, json_end);
+                            tail = state.tool_buffer.substr(json_end);
+                        }
+
+                        std::string header = std::move(state.fence_open_header);
+                        state.fence_open_header.clear();
+                        state.tool_buffer.clear();
+                        state.in_tool_call = false;
+                        state.capture_mode = ToolCaptureMode::None;
+                        if (!tail.empty()) {
+                            state.pending_sse.insert(0, tail);
+                        }
+
+                        ParsedToolCall tc;
+                        if (try_parse_tool_call_json(inner, state.tool_call_index, tc) &&
+                            is_declared_tool_name(state.declared_tools, tc.name)) {
+                            if (!record_and_emit_tool_call(state, tc)) return false;
+                        } else {
+                            if (!flush_sse_text_segment(state, header + consumed_raw)) return false;
+                        }
+                        continue;
+                    }
+                }
+
+                size_t close_fence = state.tool_buffer.find("```");
+                if (close_fence != std::string::npos) {
+                    std::string inner = state.tool_buffer.substr(0, close_fence);
+                    std::string tail = state.tool_buffer.substr(close_fence + 3);
+                    std::string header = std::move(state.fence_open_header);
+                    state.fence_open_header.clear();
                     state.tool_buffer.clear();
                     state.in_tool_call = false;
-
+                    state.capture_mode = ToolCaptureMode::None;
                     if (!tail.empty()) {
                         state.pending_sse.insert(0, tail);
                     }
 
                     ParsedToolCall tc;
-                    if (try_parse_tool_call_json(inner, state.tool_call_index, tc)) {
-                        state.inter_tool_ws.clear();
-                        state.saw_tool_call = true;
-                        state.hold_ws = true;
-                        state.finish_reason = "tool_calls";
-                        if (!emit_sse_delta_tool_call(state, state.tool_call_index++, tc)) {
-                            return false;
-                        }
+                    if (try_parse_tool_call_json(inner, state.tool_call_index, tc) &&
+                        is_declared_tool_name(state.declared_tools, tc.name)) {
+                        if (!record_and_emit_tool_call(state, tc)) return false;
                     } else {
-                        std::string fallback = open_tag + inner + close_tag;
-                        if (!flush_sse_text_segment(state, fallback)) return false;
+                        if (!flush_sse_text_segment(state, header + inner + "```")) return false;
                     }
-                    progressed = true;
-                    break;
-                }
-
-                if (next_open_pos != std::string::npos) {
-                    std::string inner = state.tool_buffer.substr(0, next_open_pos);
-                    ParsedToolCall tc;
-                    if (try_parse_tool_call_json(inner, state.tool_call_index, tc)) {
-                        std::string rest = state.tool_buffer.substr(next_open_pos);
-                        state.tool_buffer.clear();
-                        state.in_tool_call = false;
-                        state.pending_sse.insert(0, rest);
-
-                        state.inter_tool_ws.clear();
-                        state.saw_tool_call = true;
-                        state.hold_ws = true;
-                        state.finish_reason = "tool_calls";
-                        if (!emit_sse_delta_tool_call(state, state.tool_call_index++, tc)) {
-                            return false;
-                        }
-                        progressed = true;
-                        break;
-                    }
-                    search_from = next_open_pos + open_tag.size();
                     continue;
                 }
 
-                break;
-            }
-
-            if (progressed) {
-                continue;
-            }
-
-            if (final_flush) {
-                ParsedToolCall tc;
-                if (try_parse_tool_call_json(state.tool_buffer, state.tool_call_index, tc)) {
+                if (final_flush || state.tool_buffer.size() > kMaxFallbackBufferBytes) {
+                    std::string fallback = state.fence_open_header + state.tool_buffer;
+                    state.fence_open_header.clear();
                     state.tool_buffer.clear();
                     state.in_tool_call = false;
-                    state.inter_tool_ws.clear();
-                    state.saw_tool_call = true;
-                    state.hold_ws = true;
-                    state.finish_reason = "tool_calls";
-                    if (!emit_sse_delta_tool_call(state, state.tool_call_index++, tc)) {
-                        return false;
-                    }
-                } else {
-                    std::string fallback = open_tag + state.tool_buffer;
-                    state.tool_buffer.clear();
-                    state.in_tool_call = false;
+                    state.capture_mode = ToolCaptureMode::None;
                     if (!flush_sse_text_segment(state, fallback)) return false;
+                    if (final_flush) break;
+                    continue;
+                }
+                break;
+            } else if (state.capture_mode == ToolCaptureMode::BareJson) {
+                size_t json_end = find_balanced_json_object_end(state.tool_buffer, 0);
+                if (json_end != std::string::npos) {
+                    std::string inner = state.tool_buffer.substr(0, json_end);
+                    std::string tail = state.tool_buffer.substr(json_end);
+                    state.tool_buffer.clear();
+                    state.in_tool_call = false;
+                    state.capture_mode = ToolCaptureMode::None;
+                    if (!tail.empty()) {
+                        state.pending_sse.insert(0, tail);
+                    }
+
+                    ParsedToolCall tc;
+                    if (try_parse_tool_call_json(inner, state.tool_call_index, tc) &&
+                        is_declared_tool_name(state.declared_tools, tc.name)) {
+                        if (!record_and_emit_tool_call(state, tc)) return false;
+                    } else {
+                        if (!flush_sse_text_segment(state, inner)) return false;
+                    }
+                    continue;
+                }
+
+                if (final_flush || state.tool_buffer.size() > kMaxFallbackBufferBytes) {
+                    std::string fallback = std::move(state.tool_buffer);
+                    state.tool_buffer.clear();
+                    state.in_tool_call = false;
+                    state.capture_mode = ToolCaptureMode::None;
+                    if (!flush_sse_text_segment(state, fallback)) return false;
+                    if (final_flush) break;
+                    continue;
                 }
                 break;
             }
-            break;
         }
     }
 
@@ -928,6 +1510,7 @@ bool process_sse_buffer(QueryStreamState& state, bool final_flush) {
     }
     return true;
 }
+
 
 void genie_query_callback(const char* response,
                           const GenieDialog_SentenceCode_t sentenceCode,
@@ -979,11 +1562,34 @@ void genie_query_callback(const char* response,
                 return;
             }
 
+            size_t dup_trim = detect_verbatim_repetition_tail(state->full_text);
+            if (dup_trim > 0) {
+                std::cerr << "[AntiLoop/SSE] Loop ripetitivo rilevato (" << dup_trim
+                          << "B), interrompo generazione..." << std::endl;
+                size_t drop_sse = std::min(dup_trim, state->pending_sse.size());
+                state->pending_sse.erase(state->pending_sse.size() - drop_sse);
+                state->utf8_carry.clear();
+                state->stop_hit = true;
+                state->abort_requested.store(true, std::memory_order_release);
+                process_sse_buffer(*state, true);
+                return;
+            }
+
             if (!process_sse_buffer(*state, false)) {
                 return;
             }
         } else {
             state->full_text += chunk;
+
+            size_t dup_trim = detect_verbatim_repetition_tail(state->full_text);
+            if (dup_trim > 0) {
+                std::cerr << "[AntiLoop/Sync] Loop ripetitivo rilevato (" << dup_trim
+                          << "B), interrompo generazione..." << std::endl;
+                state->full_text.erase(state->full_text.size() - dup_trim);
+                state->stop_hit = true;
+                state->abort_requested.store(true, std::memory_order_release);
+                return;
+            }
         }
     }
 
@@ -1076,7 +1682,8 @@ int main(int argc, char* argv[]) {
               << Genie_getApiMinorVersion() << "."
               << Genie_getApiPatchVersion() << std::endl;
     std::cout << "[Init] Caricamento modello NPU da " << fs::current_path() << "/" << cfg_path
-              << " (context=" << ctx.context_size << ")..." << std::endl;
+              << " (context=" << ctx.context_size
+              << ", NPU_DEBUG=" << (is_npu_debug_enabled() ? "1" : "0") << ")..." << std::endl;
 
     auto t0 = std::chrono::steady_clock::now();
 
@@ -1189,6 +1796,7 @@ int main(int argc, char* argv[]) {
 
     svr.Post("/v1/chat/completions", [&ctx](const httplib::Request& req, httplib::Response& res) {
         set_cors_headers(res);
+        const bool npu_debug = is_npu_debug_enabled();
 
         json req_json;
         try {
@@ -1217,6 +1825,10 @@ int main(int argc, char* argv[]) {
         if (req_json.contains("stream_options") && req_json["stream_options"].is_object()) {
             include_usage = json_opt<bool>(req_json["stream_options"], "include_usage", false);
         }
+
+        bool has_explicit_temp = req_json.contains("temperature") && !req_json["temperature"].is_null();
+        bool has_explicit_top_p = req_json.contains("top_p") && !req_json["top_p"].is_null();
+        bool has_explicit_top_k = req_json.contains("top_k") && !req_json["top_k"].is_null();
 
         double temp = json_opt<double>(req_json, "temperature", ctx.default_temp);
         double top_p = json_opt<double>(req_json, "top_p", ctx.default_top_p);
@@ -1269,6 +1881,7 @@ int main(int argc, char* argv[]) {
                          !req_json["tools"].empty();
 
         ToolChoiceMode choice_mode = ToolChoiceMode::Auto;
+        std::string choice_label = "auto";
         std::string forced_tool_name;
         if (req_json.contains("tool_choice") && !req_json["tool_choice"].is_null()) {
             const auto& tc = req_json["tool_choice"];
@@ -1276,10 +1889,13 @@ int main(int argc, char* argv[]) {
                 std::string s = tc.get<std::string>();
                 if (s == "none") {
                     choice_mode = ToolChoiceMode::None;
+                    choice_label = "none";
                 } else if (s == "required") {
                     choice_mode = ToolChoiceMode::Required;
+                    choice_label = "required";
                 } else if (s == "auto") {
                     choice_mode = ToolChoiceMode::Auto;
+                    choice_label = "auto";
                 } else {
                     res.status = 400;
                     res.set_content(
@@ -1306,6 +1922,7 @@ int main(int argc, char* argv[]) {
                     return;
                 }
                 choice_mode = ToolChoiceMode::Named;
+                choice_label = "named:" + forced_tool_name;
             }
         }
 
@@ -1354,6 +1971,13 @@ int main(int argc, char* argv[]) {
         }
         bool tools_enabled = !tools_block.empty();
 
+        // Con tool calling attivo, evita sampling troppo permissivo se il client non ha fissato parametri
+        if (tools_enabled) {
+            if (!has_explicit_temp) temp = 0.45;
+            if (!has_explicit_top_p) top_p = 0.85;
+            if (!has_explicit_top_k) top_k = 20;
+        }
+
         std::vector<json> system_msgs;
         std::vector<json> conv_msgs;
         for (const auto& m : req_json["messages"]) {
@@ -1387,6 +2011,7 @@ int main(int argc, char* argv[]) {
         std::string prompt;
         uint32_t prompt_tokens = 0;
         size_t dropped_turns = 0;
+        bool tools_dropped_for_overflow = false;
 
         {
             std::lock_guard<std::mutex> lock(ctx.npu_mutex);
@@ -1430,6 +2055,8 @@ int main(int argc, char* argv[]) {
                           << "); escludo tools -> " << no_tools_tok << " tok." << std::endl;
                 tools_block.clear();
                 tools_enabled = false;
+                effective_tools = json::array();
+                tools_dropped_for_overflow = true;
                 prompt = std::move(no_tools_prompt);
                 prompt_tokens = no_tools_tok;
             }
@@ -1453,15 +2080,50 @@ int main(int argc, char* argv[]) {
         uint32_t remaining_ctx = safe_limit - prompt_tokens;
         uint32_t effective_max_tokens = std::max<uint32_t>(1, std::min(requested_max, remaining_ctx));
 
+        std::string chat_id = make_chat_id();
+        int64_t created_ts = unix_timestamp_now();
+
+        if (npu_debug) {
+            std::lock_guard<std::mutex> lk(g_log_mutex);
+            std::fprintf(
+                stderr,
+                "[DEBUG/REQ] id=%s stream=%s body=%zuB msgs=%zu(sys=%zu,conv=%zu,dropped=%zu) "
+                "tools=%zu(choice=%s,overflow_drop=%d) sampler=(temp=%.2f,top_p=%.2f,top_k=%d,seed=%d) "
+                "tokens=(prompt=%u/budget=%u/safe=%u,req_max=%u,eff_max=%u) prompt_preview=\"%s\"\n",
+                chat_id.c_str(),
+                stream ? "true" : "false",
+                req.body.size(),
+                req_json["messages"].size(),
+                system_msgs.size(),
+                conv_msgs.size(),
+                dropped_turns,
+                tools_enabled ? effective_tools.size() : size_t(0),
+                choice_label.c_str(),
+                tools_dropped_for_overflow ? 1 : 0,
+                temp,
+                top_p,
+                top_k,
+                seed,
+                prompt_tokens,
+                max_prompt_budget,
+                safe_limit,
+                requested_max,
+                effective_max_tokens,
+                compact_preview_for_log(prompt, 500).c_str());
+            if (remaining_ctx < 256) {
+                std::fprintf(stderr,
+                             "[DEBUG/WARN] remaining_ctx=%u molto stretto: possibile troncamento JSON in risposta.\n",
+                             remaining_ctx);
+            }
+            std::fflush(stderr);
+        }
+
         std::cout << "[Chat] stream=" << (stream ? "true" : "false")
                   << " prompt_tokens=" << prompt_tokens
                   << " max_gen=" << effective_max_tokens
                   << " dropped=" << dropped_turns
                   << " tools=" << (tools_enabled ? std::to_string(effective_tools.size()) : "0")
                   << " body_bytes=" << req.body.size() << std::endl;
-
-        std::string chat_id = make_chat_id();
-        int64_t created_ts = unix_timestamp_now();
 
         if (stream) {
             res.set_header("Cache-Control", "no-cache");
@@ -1470,7 +2132,8 @@ int main(int argc, char* argv[]) {
             res.set_chunked_content_provider(
                 "text/event-stream",
                 [&ctx, prompt, stops, temp, top_p, top_k, seed, prompt_tokens, effective_max_tokens,
-                 chat_id, created_ts, include_usage, tools_enabled](size_t /*offset*/, httplib::DataSink& sink) {
+                 chat_id, created_ts, include_usage, tools_enabled, effective_tools, npu_debug](
+                    size_t /*offset*/, httplib::DataSink& sink) {
                     std::lock_guard<std::mutex> lock(ctx.npu_mutex);
 
                     prepare_dialog(ctx, temp, top_p, top_k, seed, stops, effective_max_tokens);
@@ -1498,8 +2161,10 @@ int main(int argc, char* argv[]) {
                     state.sse_keep_patterns = stops;
                     if (tools_enabled) {
                         state.sse_keep_patterns.emplace_back("<tool_call>");
+                        state.sse_keep_patterns.emplace_back("```");
                     }
                     state.tools_enabled = tools_enabled;
+                    state.declared_tools = effective_tools;
                     state.chat_id = chat_id;
                     state.model_id = ctx.model_id;
                     state.created_ts = created_ts;
@@ -1564,6 +2229,29 @@ int main(int argc, char* argv[]) {
 
                     ensure_dialog_reset(ctx, "post-sse");
 
+                    if (npu_debug) {
+                        std::string names;
+                        for (size_t i = 0; i < state.emitted_tool_names.size(); ++i) {
+                            if (i > 0) names += ",";
+                            names += state.emitted_tool_names[i];
+                        }
+                        std::lock_guard<std::mutex> lk(g_log_mutex);
+                        std::fprintf(
+                            stderr,
+                            "[DEBUG/RES] id=%s mode=sse q_st=%d occ_post=%u completion_tok=%u "
+                            "tool_calls=%u[%s] suppressed_post=%zu finish_reason=%s raw=\"%s\"\n",
+                            chat_id.c_str(),
+                            static_cast<int>(q_st),
+                            occ_post_query,
+                            completion_tokens,
+                            state.tool_call_index,
+                            names.c_str(),
+                            state.suppressed_post_tool_chars,
+                            state.finish_reason.c_str(),
+                            compact_preview_for_log(state.full_text, 900).c_str());
+                        std::fflush(stderr);
+                    }
+
                     std::cout << "[KV/SSE] occ_post_query=" << occ_post_query
                               << " completion_tok=" << completion_tokens
                               << " tool_calls=" << state.tool_call_index
@@ -1616,6 +2304,7 @@ int main(int argc, char* argv[]) {
         state.sink = nullptr;
         state.stops = stops;
         state.tools_enabled = tools_enabled;
+        state.declared_tools = effective_tools;
         state.chat_id = chat_id;
         state.model_id = ctx.model_id;
         state.created_ts = created_ts;
@@ -1685,9 +2374,16 @@ int main(int argc, char* argv[]) {
         json message_obj = {{"role", "assistant"}};
         std::vector<ParsedToolCall> parsed_calls;
         std::string clean_content = state.full_text;
+        size_t suppressed_post_chars = 0;
 
         if (tools_enabled) {
-            extract_tool_calls_from_text(state.full_text, parsed_calls, clean_content);
+            extract_tool_calls_from_text(
+                state.full_text,
+                effective_tools,
+                true,
+                parsed_calls,
+                clean_content,
+                suppressed_post_chars);
         }
 
         if (!parsed_calls.empty()) {
@@ -1714,6 +2410,29 @@ int main(int argc, char* argv[]) {
             if (completion_tokens >= effective_max_tokens && !state.stop_hit) {
                 state.finish_reason = "length";
             }
+        }
+
+        if (npu_debug) {
+            std::string names;
+            for (size_t i = 0; i < parsed_calls.size(); ++i) {
+                if (i > 0) names += ",";
+                names += parsed_calls[i].name;
+            }
+            std::lock_guard<std::mutex> lk(g_log_mutex);
+            std::fprintf(
+                stderr,
+                "[DEBUG/RES] id=%s mode=sync q_st=%d occ_post=%u completion_tok=%u "
+                "tool_calls=%zu[%s] suppressed_post=%zu finish_reason=%s raw=\"%s\"\n",
+                chat_id.c_str(),
+                static_cast<int>(q_st),
+                occ_post_query,
+                completion_tokens,
+                parsed_calls.size(),
+                names.c_str(),
+                suppressed_post_chars,
+                state.finish_reason.c_str(),
+                compact_preview_for_log(state.full_text, 900).c_str());
+            std::fflush(stderr);
         }
 
         json response_json = {

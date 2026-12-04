@@ -12,9 +12,16 @@
         "sampler": {
             "version": 1,
             "seed": -1,
-            "temp": 0.7,
-            "top-k": 40,
-            "top-p": 0.9
+            "temp": 0.45,
+            "top-k": 20,
+            "top-p": 0.85,
+            "token-penalty": {
+                "version": 1,
+                "penalize-last-n": 64,
+                "repetition-penalty": 1.12,
+                "presence-penalty": 0.15,
+                "frequency-penalty": 0.0
+            }
         },
         "tokenizer": {
             "version": 1,
