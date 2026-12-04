@@ -20,7 +20,7 @@ NDK_DIR="${NDK_DIR:-$WS/ndk}"
 DEVICE_DIR="${DEVICE_DIR:-/data/local/tmp/npu_llm}"
 
 # Rete & API target (sovrascrivibili via env)
-PAD_IP="${PAD_IP:-192.168.10.166}"
+PAD_IP="${PAD_IP:-192.168.10.167}"
 PAD_PORT="${PAD_PORT:-8080}"
 MODEL_ID="${MODEL_ID:-qwen3-4b-instruct-2507-npu}"
 

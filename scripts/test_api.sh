@@ -173,5 +173,189 @@ if [[ "$RUN_STOP_TEST" -eq 1 ]]; then
     ok "Recovery post-Stop riuscito -> $POST_STOP"
 fi
 
+
+section "6. TEST TOOL CALLS (sync, SSE parallelo, round-trip role: tool, tool_choice: none)"
+TC_SYNC=$(curl -sf --max-time 60 -X POST "$BASE_URL/v1/chat/completions" \
+    -H "Content-Type: application/json" \
+    -d "{
+      \"model\": \"$MODEL_ID\",
+      \"temperature\": 0,
+      \"stream\": false,
+      \"tools\": [{
+        \"type\": \"function\",
+        \"function\": {
+          \"name\": \"get_weather\",
+          \"description\": \"Restituisce il meteo attuale per una città\",
+          \"parameters\": {
+            \"type\": \"object\",
+            \"properties\": {\"city\": {\"type\": \"string\"}},
+            \"required\": [\"city\"]
+          }
+        }
+      }],
+      \"messages\": [{\"role\": \"user\", \"content\": \"Che tempo fa oggi a Roma?\"}]
+    }") || abort "Tool call sync fallita."
+
+python3 - "$TC_SYNC" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1])
+c = r["choices"][0]
+msg = c["message"]
+assert c["finish_reason"] == "tool_calls", f"finish_reason inatteso: {c['finish_reason']}"
+assert msg.get("content") is None, f"content non null: {msg.get('content')!r}"
+tcs = msg.get("tool_calls", [])
+assert len(tcs) == 1, f"Attesa 1 tool_call, trovate {len(tcs)}: {tcs}"
+tc = tcs[0]
+assert tc["id"].startswith("call_"), f"id non valido: {tc['id']}"
+assert tc["type"] == "function"
+assert tc["function"]["name"] == "get_weather"
+args = json.loads(tc["function"]["arguments"])
+assert args.get("city", "").lower() == "roma", f"Argomenti inattesi: {args}"
+print(f"[OK] 6a Sync single tool_call OK | id={tc['id']} args={args}")
+PY
+
+curl -sfN --max-time 60 -X POST "$BASE_URL/v1/chat/completions" \
+    -H "Content-Type: application/json" \
+    -d "{
+      \"model\": \"$MODEL_ID\",
+      \"temperature\": 0,
+      \"stream\": true,
+      \"stream_options\": {\"include_usage\": true},
+      \"tool_choice\": \"required\",
+      \"tools\": [{
+        \"type\": \"function\",
+        \"function\": {
+          \"name\": \"get_weather\",
+          \"description\": \"Restituisce il meteo attuale per una città\",
+          \"parameters\": {
+            \"type\": \"object\",
+            \"properties\": {\"city\": {\"type\": \"string\"}},
+            \"required\": [\"city\"]
+          }
+        }
+      }],
+      \"messages\": [{\"role\": \"user\", \"content\": \"Confronta il meteo di Roma e Torino chiamando get_weather per entrambe.\"}]
+    }" > "$TMP_DIR/tc_sse.out" || abort "Tool call SSE parallela fallita."
+
+python3 - "$TMP_DIR/tc_sse.out" <<'PY'
+import json, sys
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+chunks = [l[6:] for l in lines if l.startswith("data: ")]
+assert chunks and chunks[-1] == "[DONE]", f"Manca [DONE] finale: {chunks[-3:]}"
+agg = {}
+content_acc = ""
+finish_reason = None
+for raw in chunks[:-1]:
+    obj = json.loads(raw)
+    if not obj.get("choices"):
+        continue
+    ch = obj["choices"][0]
+    if ch.get("finish_reason") is not None:
+        finish_reason = ch["finish_reason"]
+    delta = ch.get("delta", {})
+    if delta.get("content"):
+        content_acc += delta["content"]
+    for tc in delta.get("tool_calls", []):
+        idx = tc["index"]
+        slot = agg.setdefault(idx, {"id": "", "type": "", "name": "", "arguments": ""})
+        if tc.get("id"):
+            slot["id"] += tc["id"]
+        if tc.get("type"):
+            slot["type"] += tc["type"]
+        fn = tc.get("function", {})
+        if fn.get("name"):
+            slot["name"] += fn["name"]
+        if fn.get("arguments"):
+            slot["arguments"] += fn["arguments"]
+
+assert "<tool_call>" not in content_acc and "</tool_call>" not in content_acc, f"Tag trapelato in content: {content_acc!r}"
+assert finish_reason == "tool_calls", f"finish_reason SSE inatteso: {finish_reason}"
+assert len(agg) == 2, f"Attese 2 tool_calls parallele in SSE, trovate {len(agg)}: {agg}"
+cities = []
+for idx in sorted(agg):
+    slot = agg[idx]
+    assert slot["id"].startswith("call_"), f"id non valido: {slot}"
+    assert slot["name"] == "get_weather"
+    cities.append(json.loads(slot["arguments"]).get("city", "").lower())
+assert "roma" in cities and "torino" in cities, f"Città attese Roma/Torino, trovate: {cities}"
+print(f"[OK] 6b SSE parallel tool_calls OK | cities={cities}")
+PY
+
+TC_ROUNDTRIP=$(curl -sf --max-time 60 -X POST "$BASE_URL/v1/chat/completions" \
+    -H "Content-Type: application/json" \
+    -d "{
+      \"model\": \"$MODEL_ID\",
+      \"temperature\": 0.2,
+      \"stream\": false,
+      \"tools\": [{
+        \"type\": \"function\",
+        \"function\": {
+          \"name\": \"get_weather\",
+          \"description\": \"Restituisce il meteo attuale per una città\",
+          \"parameters\": {
+            \"type\": \"object\",
+            \"properties\": {\"city\": {\"type\": \"string\"}},
+            \"required\": [\"city\"]
+          }
+        }
+      }],
+      \"messages\": [
+        {\"role\": \"user\", \"content\": \"Confronta il meteo di Roma e Torino.\"},
+        {
+          \"role\": \"assistant\",
+          \"content\": null,
+          \"tool_calls\": [
+            {\"id\": \"call_001\", \"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"arguments\": \"{\\\"city\\\":\\\"Roma\\\"}\"}},
+            {\"id\": \"call_002\", \"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"arguments\": \"{\\\"city\\\":\\\"Torino\\\"}\"}}
+          ]
+        },
+        {\"role\": \"tool\", \"tool_call_id\": \"call_001\", \"content\": \"{\\\"city\\\":\\\"Roma\\\",\\\"temp_c\\\":22,\\\"condition\\\":\\\"soleggiato\\\"}\"},
+        {\"role\": \"tool\", \"tool_call_id\": \"call_002\", \"content\": \"{\\\"city\\\":\\\"Torino\\\",\\\"temp_c\\\":14,\\\"condition\\\":\\\"nuvoloso\\\"}\"}
+      ]
+    }") || abort "Tool round-trip fallito."
+
+python3 - "$TC_ROUNDTRIP" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1])
+c = r["choices"][0]
+txt = c["message"].get("content") or ""
+assert c["finish_reason"] == "stop", f"finish_reason inatteso: {c['finish_reason']}"
+assert "22" in txt and "14" in txt, f"Valori tool_response assenti in risposta: {txt!r}"
+print(f"[OK] 6c Round-trip role=tool OK | text={txt!r}")
+PY
+
+TC_NONE=$(curl -sf --max-time 60 -X POST "$BASE_URL/v1/chat/completions" \
+    -H "Content-Type: application/json" \
+    -d "{
+      \"model\": \"$MODEL_ID\",
+      \"temperature\": 0,
+      \"stream\": false,
+      \"tool_choice\": \"none\",
+      \"tools\": [{
+        \"type\": \"function\",
+        \"function\": {
+          \"name\": \"get_weather\",
+          \"description\": \"Restituisce il meteo attuale per una città\",
+          \"parameters\": {
+            \"type\": \"object\",
+            \"properties\": {\"city\": {\"type\": \"string\"}},
+            \"required\": [\"city\"]
+          }
+        }
+      }],
+      \"messages\": [{\"role\": \"user\", \"content\": \"Spiegami in una frase che cos'è la NPU.\"}]
+    }") || abort "Tool choice none fallito."
+
+python3 - "$TC_NONE" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1])
+c = r["choices"][0]
+msg = c["message"]
+assert c["finish_reason"] == "stop", f"finish_reason inatteso: {c['finish_reason']}"
+assert "tool_calls" not in msg, f"Emessa tool_call nonostante tool_choice=none: {msg}"
+assert (msg.get("content") or "").strip() != ""
+print(f"[OK] 6d tool_choice=none OK | text={msg['content']!r}")
+PY
+
 echo
 ok "TUTTI I TEST COMPLETATI CON SUCCESSO!"
