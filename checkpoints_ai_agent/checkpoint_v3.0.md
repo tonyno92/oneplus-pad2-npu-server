@@ -1,4 +1,4 @@
-# Checkpoint v2.1 — OnePlus Pad 2 NPU-Only OpenAI Server (`wip/tool-calls`)
+# Checkpoint v3.0 — OnePlus Pad 2 NPU-Only OpenAI Server (`wip/tool-calls`)
 
 > **Data:** 2026-12-04  
 > **Branch:** `wip/tool-calls`  

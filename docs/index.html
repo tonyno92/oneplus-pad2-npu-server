@@ -90,13 +90,13 @@
     <div class="arch-node client">
       <small>01 · CLIENT LAN</small>
       <h3>VS Code / Continue / Cursor / Cline / Alpaca</h3>
-      <p>HTTP/1.1 · JSON · SSE (192.168.10.166:8080)</p>
+      <p>HTTP/1.1 · JSON · SSE · Tool Calls (192.168.10.167:8080)</p>
     </div>
     <div class="connector">↓ HTTP :8080</div>
     <div class="arch-node">
       <small>02 · ANDROID USER SPACE (setsid daemon)</small>
       <h3>npu-openai-server</h3>
-      <p>src/npu-openai-server.cpp · C++17 · NDK r30 · std::mutex · ChatML · Sliding Window · UTF-8 SSE</p>
+      <p>src/npu-openai-server.cpp · C++17 · NDK r30 · std::mutex · Qwen3 ChatML + Tool Calls · Sliding Window (3936) · UTF-8 SSE</p>
     </div>
     <div class="connector">↓ Genie C API 1.20.0</div>
     <div class="arch-node highlight">
@@ -401,7 +401,7 @@
     <div><span>CLI init (genie-t2t-run)</span><b>5.20 s</b></div>
     <div><span>GenieDialog_free</span><b>0.31 s</b></div>
     <div><span>Memoria DMA-BUF runtime</span><b>~328 MB (343.933.440 B / 8 buffer)</b></div>
-    <div><span>Context window / Budget ar128</span><b>4096 / 3968 token</b></div>
+    <div><span>Context / Budget ar128 / Safe limit</span><b>4096 / 3968 / 3936 token</b></div>
   </div>
 </section>
 
@@ -427,7 +427,7 @@
   <div class="endpoint">
     <span class="method post">POST</span>
     <code>/v1/chat/completions</code>
-    <p>Gestione conversazioni multi-turno con sliding-window applicativo, streaming SSE (<code>data: [DONE]</code>) e risposta JSON completa con <code>usage</code>.</p>
+    <p>Gestione conversazioni multi-turno con sliding-window applicativo (<code>safe_limit = 3936</code>), streaming SSE (<code>data: [DONE]</code>), risposta JSON con <code>usage</code> e supporto completo <code>tools</code> / <code>tool_choice</code> / <code>tool_calls</code>.</p>
   </div>
 
   <div class="endpoint">
@@ -443,8 +443,9 @@
     <div><span>top_p / top_k / seed</span><b>Sampler dinamico via GenieSampler_applyConfig</b></div>
     <div><span>max_tokens / max_completion_tokens</span><b>Applicati con GenieDialog_setMaxNumTokens</b></div>
     <div><span>stream / stream_options.include_usage</span><b>SSE (con UTF-8 carry buffer) / JSON</b></div>
-    <div><span>stop</span><b>Stop sequences native + filtro prefissi SSE</b></div>
-    <div><span>tools / tool_calls (input storico)</span><b>ChatML &lt;tool_call&gt; / &lt;tool_response&gt; (output parsing in Modulo 4)</b></div>
+    <div><span>stop</span><b>Stop sequences native + filtro prefissi SSE + Abort on disconnect</b></div>
+    <div><span>tools / tool_choice / tool_calls</span><b>Template Qwen3 nativo, parser &lt;tool_call&gt; sync &amp; SSE (delta.tool_calls), round-trip role: tool</b></div>
+    <div><span>Sliding-window / Guardrail</span><b>Taglia prima i turni vecchi preservando i tools (safe_limit = 3936)</b></div>
     <div><span>Persistenza tablet</span><b>scripts/device/{start,stop,status}_server.sh</b></div>
   </div>
 
@@ -453,7 +454,7 @@
   <div class="code-card">
     <div class="code-header">OPENAI CLIENT · CONTINUE / CLINE / CURSOR / ALPACA <span>ACTIVE LAN CONFIG</span></div>
     <pre><code>Base URL:
-http://192.168.10.166:8080/v1
+http://192.168.10.167:8080/v1
 
 Model:
 qwen3-4b-instruct-2507-npu
@@ -467,14 +468,14 @@ Context Length:
 
   <div class="info-box">
     <b>Stato operativo in LAN:</b>
-    il server è compilato, deployato in <code>/data/local/tmp/npu_llm/</code> e validato con <code>curl</code> e <b>Alpaca</b> sia in <code>stream: false</code> che in conversazioni lunghe <code>stream: true</code> (risolti i bug di <code>SIGSEGV</code> SSE e di overflow KV dopo turni lunghi). Template pronti disponibili in <code>configs/clients/</code>.
+    il server è compilato, deployato in <code>/data/local/tmp/npu_llm/</code> e validato con <code>./scripts/test_api.sh</code> (sezioni 1–6: health, sync, SSE UTF-8, KV multi-turno, recovery Stop/Abort #3, <code>tool_calls</code> singoli/paralleli sync &amp; SSE, round-trip <code>role: &quot;tool&quot;</code> e <code>tool_choice: &quot;none&quot;</code>). Template pronti in <code>configs/clients/</code>.
   </div>
 
   <div class="warning-box">
-    <b>Task aperti sul server:</b>
-    (1) Risoluzione <b>Bug #3</b>: premendo <b>Stop</b> su Alpaca durante <code>stream: true</code>, le richieste successive si bloccano fino al riavvio (<code>GENIE_DIALOG_ACTION_ABORT</code> / <code>npu_mutex</code>).
-    (2) Allineamento <code>safe_limit</code> da <code>4032</code> a <code>3936</code> (<code>4096 - 160</code>).
-    (3) Parsing strutturato di <code>&lt;tool_call&gt;</code> in risposta OpenAI nativa per agenti IDE.
+    <b>Verifiche finali residue (Modulo 3.3):</b>
+    (1) Test <code>/health</code> e <code>test_api.sh</code> con cavo USB scollegato e schermo spento (verifica persistenza anti-Doze).
+    (2) Validazione end-to-end da VS Code (Continue / Cline / Cursor) con agenti e file reali.
+    (3) Verifica ciclo completo di ripristino tramite <code>scripts/device/stop_server.sh</code>.
   </div>
 </section>
 
@@ -494,7 +495,7 @@ Context Length:
         <li><code>scripts/env.sh</code> + <code>setup_env.sh</code> (bootstrap NDK r30, QAIRT, <code>.bin</code>)</li>
         <li><code>scripts/check_deploy.sh</code> (verifica dry-run) &amp; <code>build.sh</code></li>
         <li><code>scripts/deploy.sh</code> / <code>build_deploy.sh</code> (<code>-y --restart --with-model</code>)</li>
-        <li><code>scripts/test_api.sh</code> (suite HTTP, SSE UTF-8, multi-turno KV, Stop/Abort)</li>
+        <li><code>scripts/test_api.sh</code> (suite 1–6: HTTP, SSE UTF-8, multi-turno KV, Stop/Abort, <code>tool_calls</code>)</li>
         <li><code>tests/</code> (<code>smoke/</code>, <code>prompts/</code>, <code>agentic/</code>) + <code>Makefile</code></li>
       </ul>
     </article>
@@ -508,7 +509,7 @@ Context Length:
         <li><code>.agents/rules/02-qairt-genie-quirks.md</code> (firme 1.20.0 &amp; bug noti SDK)</li>
         <li><code>.agents/rules/03-docs-and-checkpoint-sync.md</code></li>
         <li><code>.agents/skills/</code> (<code>build-deploy-npu</code>, <code>inspect-qairt-sdk</code>, <code>test-openai-api</code>, <code>sync-project-docs</code>)</li>
-        <li><code>checkpoints_ai_agent/checkpoint_v2.0.md</code> + <code>README.md</code> per ogni cartella</li>
+        <li><code>checkpoints_ai_agent/checkpoint_v3.0.md</code> + <code>README.md</code> per ogni cartella</li>
       </ul>
     </article>
   </div>
@@ -596,13 +597,13 @@ make test       # ./scripts/test_api.sh</code></pre>
 
   <div class="progress-summary">
     <div>
-      <strong>88%</strong>
-      <span>Moduli 0–2 completi · Modulo 3 operativo in LAN + Repository AI-Agent Ready</span>
+      <strong>94%</strong>
+      <span>Moduli 0–2 completi · Modulo 3 operativo in LAN (Stop/Abort OK, safe_limit 3936, tool_calls sync/SSE)</span>
     </div>
     <div class="progress-track">
-      <span style="width:88%"></span>
+      <span style="width:94%"></span>
     </div>
-    <small>Prossimi passi: fix Bug #3 (Stop/Abort SSE), safe_limit = 3936, validazione VS Code e supporto tool_calls.</small>
+    <small>Prossimi passi: test LAN con USB scollegato/schermo spento, validazione IDE VS Code e verifica stop_server.sh.</small>
   </div>
 
   <div class="timeline">
@@ -648,7 +649,8 @@ make test       # ./scripts/test_api.sh</code></pre>
           <li>✓ Step 3.2 — API OpenAI, sliding-window, <code>setMaxNumTokens</code>, KV occupancy, fix <code>SIGSEGV</code>/UTF-8 SSE</li>
           <li>✓ Workaround QAIRT — Fix bug KV <code>reset()</code> tramite <code>longcontext sliding-window</code> in <code>configs/genie_config.json</code></li>
           <li>✓ Step 3.3a — Script <code>start/stop/status_server.sh</code> anti-Doze reversibili (init 3875 ms)</li>
-          <li>✓ Step 3.3b — Riorganizzazione repo (<code>src/</code>, <code>configs/</code>, <code>scripts/</code>, <code>tests/</code>), <code>Makefile</code>, <code>setup_env.sh</code>, <code>test_api.sh</code> e setup AI-Agent (<code>AGENTS.md</code> + <code>.agents/</code>)</li>
+          <li>✓ Step 3.3b — Riorganizzazione repo (<code>src/</code>, <code>configs/</code>, <code>scripts/</code>, <code>tests/</code>), <code>Makefile</code>, <code>setup_env.sh</code> e setup AI-Agent (<code>AGENTS.md</code> + <code>.agents/</code>)</li>
+          <li>✓ Fix Bug #3 &amp; Budget — Recovery Stop/Abort SSE (<code>GENIE_DIALOG_ACTION_ABORT</code>), <code>safe_limit = 3936</code> (<code>ar128</code>) e suite <code>test_api.sh</code> (sez. 1–6)</li>
           <li>○ Step 3.3c — Test cavo USB scollegato/schermo spento, VS Code (Continue/Cline/Cursor) e verifica <code>stop_server.sh</code></li>
         </ul>
         <span class="status pending-label">IN CORSO</span>
@@ -658,14 +660,14 @@ make test       # ./scripts/test_api.sh</code></pre>
     <article class="timeline-item pending">
       <span class="timeline-marker">04</span>
       <div>
-        <small>MODULE 04 · NEXT</small>
+        <small>MODULE 04 · ATTIVO</small>
         <h3>Tool Calling Agenti &amp; Ottimizzazioni</h3>
         <p>Supporto nativo per agenti IDE e ottimizzazione TTFT.</p>
         <ul>
-          <li>○ Gestione <code>tools</code> / <code>tool_choice</code> in request Qwen3 + parsing <code>&lt;tool_call&gt;</code> in <code>message.tool_calls</code> (sync) e <code>delta.tool_calls</code> (SSE)</li>
+          <li>✓ Gestione <code>tools</code> / <code>tool_choice</code> (template Qwen3 nativo, sliding-window con priorità ai tools) + parsing <code>&lt;tool_call&gt;</code> in <code>message.tool_calls</code> (sync) e <code>delta.tool_calls</code> (SSE), inclusa tolleranza chiamate parallele W4A16</li>
           <li>○ Valutazione riuso prefisso KV tramite <code>GENIE_DIALOG_SENTENCE_REWIND</code></li>
         </ul>
-        <span class="status pending-label">PIANIFICATO</span>
+        <span class="status pending-label">IN CORSO</span>
       </div>
     </article>
 
@@ -692,7 +694,7 @@ make test       # ./scripts/test_api.sh</code></pre>
   </div>
   <p>Technical documentation · Snapdragon 8 Gen 3 · Hexagon V75</p>
   <small>
-    Documentazione allineata a plane.md e checkpoint_v2.0.md · QAIRT 2.50.0.260828 · Genie C API 1.20.0 · NDK r30.
+    Documentazione allineata a plane.md e checkpoint_v3.0.md · QAIRT 2.50.0.260828 · Genie C API 1.20.0 · NDK r30.
   </small>
   <small class="copyright">STATIC DOCUMENTATION · GITHUB PAGES</small>
 </footer>
